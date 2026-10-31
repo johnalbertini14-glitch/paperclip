@@ -119,6 +119,7 @@ import {
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
   isUuidLike,
+  ISSUE_PRIORITIES,
   type IssueCreationSource,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
   type CompactIssue,
@@ -8312,6 +8313,19 @@ export function issueRoutes(
         ? Number.parseInt(rawOffset, 10)
         : null;
     const attention = req.query.attention as string | undefined;
+    const unassignedBoth = parseOptionalBooleanQuery(req.query.unassignedBoth);
+    const rawAssigneeAny = req.query.assigneeAny;
+    const assigneeAny = typeof rawAssigneeAny === "string"
+      ? rawAssigneeAny.split(",").map((value) => value.trim())
+      : undefined;
+    const rawCreatedByAny = req.query.createdByAny;
+    const createdByAny = typeof rawCreatedByAny === "string"
+      ? rawCreatedByAny.split(",").map((value) => value.trim())
+      : undefined;
+    const rawPriorities = req.query.priorities;
+    const priorities = typeof rawPriorities === "string"
+      ? rawPriorities.split(",").map((value) => value.trim()).filter(Boolean)
+      : undefined;
     const sortField = req.query.sortField as string | undefined;
     const sortDir = req.query.sortDir as string | undefined;
     const view = req.query.view as string | undefined;
@@ -8410,6 +8424,50 @@ export function issueRoutes(
         .json({ error: "hasPlanDocument must be true or false when provided" });
       return;
     }
+    if (unassignedBoth === null) {
+      res.status(400).json({ error: "unassignedBoth must be true or false when provided" });
+      return;
+    }
+    if (rawAssigneeAny !== undefined && (
+      !assigneeAny?.length || assigneeAny.length > 50
+      || assigneeAny.some((value) => value !== "unassigned" && value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
+    )) {
+      res.status(400).json({ error: "assigneeAny must contain up to 50 typed agent/user UUIDs, user:me or unassigned" });
+      return;
+    }
+    if (assigneeAny?.includes("user:me")) {
+      if (req.actor.type !== "board" || !req.actor.userId) {
+        res.status(403).json({ error: "assigneeAny=user:me requires board authentication" });
+        return;
+      }
+      for (const [index, value] of assigneeAny.entries()) {
+        if (value === "user:me") assigneeAny[index] = `user:${req.actor.userId}`;
+      }
+    }
+    if (rawCreatedByAny !== undefined && (
+      !createdByAny?.length || createdByAny.length > 50
+      || createdByAny.some((value) => value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
+    )) {
+      res.status(400).json({ error: "createdByAny must contain up to 50 typed agent/user UUIDs or user:me" });
+      return;
+    }
+    if (createdByAny?.includes("user:me")) {
+      if (req.actor.type !== "board" || !req.actor.userId) {
+        res.status(403).json({ error: "createdByAny=user:me requires board authentication" });
+        return;
+      }
+      for (const [index, value] of createdByAny.entries()) {
+        if (value === "user:me") createdByAny[index] = `user:${req.actor.userId}`;
+      }
+    }
+    if (rawPriorities !== undefined && (
+      !priorities?.length || priorities.some((value) =>
+        !ISSUE_PRIORITIES.includes(value as (typeof ISSUE_PRIORITIES)[number])
+      )
+    )) {
+      res.status(400).json({ error: "priorities must be a comma-separated list of issue priorities" });
+      return;
+    }
     if (includeLiveDescendantSummary === null) {
       res.status(400).json({
         error:
@@ -8453,7 +8511,11 @@ export function issueRoutes(
       readCondition: await issueReadSqlCondition(db, req.actor),
       attention: attention === "blocked" ? "blocked" : undefined,
       status: req.query.status as string | string[] | undefined,
+      priorities,
+      createdByAny,
+      assigneeAny,
       assigneeAgentId,
+      unassignedBoth: unassignedBoth === true,
       participantAgentId: req.query.participantAgentId as string | undefined,
       assigneeUserId,
       touchedByUserId,
@@ -8661,6 +8723,19 @@ export function issueRoutes(
       return;
     }
     const attention = req.query.attention as string | undefined;
+    const unassignedBoth = parseOptionalBooleanQuery(req.query.unassignedBoth);
+    const rawAssigneeAny = req.query.assigneeAny;
+    const assigneeAny = typeof rawAssigneeAny === "string"
+      ? rawAssigneeAny.split(",").map((value) => value.trim())
+      : undefined;
+    const rawCreatedByAny = req.query.createdByAny;
+    const createdByAny = typeof rawCreatedByAny === "string"
+      ? rawCreatedByAny.split(",").map((value) => value.trim())
+      : undefined;
+    const rawPriorities = req.query.priorities;
+    const priorities = typeof rawPriorities === "string"
+      ? rawPriorities.split(",").map((value) => value.trim()).filter(Boolean)
+      : undefined;
     const hasPlanDocument = parseOptionalBooleanQuery(
       req.query.hasPlanDocument,
     );
@@ -8682,12 +8757,60 @@ export function issueRoutes(
         .json({ error: "hasPlanDocument must be true or false when provided" });
       return;
     }
+    if (unassignedBoth === null) {
+      res.status(400).json({ error: "unassignedBoth must be true or false when provided" });
+      return;
+    }
+    if (rawAssigneeAny !== undefined && (
+      !assigneeAny?.length || assigneeAny.length > 50
+      || assigneeAny.some((value) => value !== "unassigned" && value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
+    )) {
+      res.status(400).json({ error: "assigneeAny must contain up to 50 typed agent/user UUIDs, user:me or unassigned" });
+      return;
+    }
+    if (assigneeAny?.includes("user:me")) {
+      if (req.actor.type !== "board" || !req.actor.userId) {
+        res.status(403).json({ error: "assigneeAny=user:me requires board authentication" });
+        return;
+      }
+      for (const [index, value] of assigneeAny.entries()) {
+        if (value === "user:me") assigneeAny[index] = `user:${req.actor.userId}`;
+      }
+    }
+    if (rawCreatedByAny !== undefined && (
+      !createdByAny?.length || createdByAny.length > 50
+      || createdByAny.some((value) => value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
+    )) {
+      res.status(400).json({ error: "createdByAny must contain up to 50 typed agent/user UUIDs or user:me" });
+      return;
+    }
+    if (createdByAny?.includes("user:me")) {
+      if (req.actor.type !== "board" || !req.actor.userId) {
+        res.status(403).json({ error: "createdByAny=user:me requires board authentication" });
+        return;
+      }
+      for (const [index, value] of createdByAny.entries()) {
+        if (value === "user:me") createdByAny[index] = `user:${req.actor.userId}`;
+      }
+    }
+    if (rawPriorities !== undefined && (
+      !priorities?.length || priorities.some((value) =>
+        !ISSUE_PRIORITIES.includes(value as (typeof ISSUE_PRIORITIES)[number])
+      )
+    )) {
+      res.status(400).json({ error: "priorities must be a comma-separated list of issue priorities" });
+      return;
+    }
 
     const blockedCountFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
       attention: "blocked",
       status: req.query.status as string | string[] | undefined,
+      priorities,
+      createdByAny,
+      assigneeAny,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
+      unassignedBoth: unassignedBoth === true,
       participantAgentId: req.query.participantAgentId as string | undefined,
       assigneeUserId: req.query.assigneeUserId as string | undefined,
       projectId: req.query.projectId as string | undefined,

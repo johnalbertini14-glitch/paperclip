@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -35,7 +35,7 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-list-routes-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, 90_000);
 
   afterEach(async () => {
     __clearIssueListResponseCacheForTests();
@@ -96,6 +96,113 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
       grantedByUserId: null,
     });
   }
+
+  it("filters typed assignees and both-unassigned before paging with the same blocked count", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    const userId = randomUUID();
+    const agentIssueId = randomUUID();
+    const userIssueId = randomUUID();
+    const unassignedIssueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Assignee OR paging", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await seedCloudTenantMember(companyId, userId);
+    await db.insert(agents).values([agentId, otherAgentId].map((id) => ({ id, companyId, name: `Agent ${id}`, role: "engineer", status: "active" as const, adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} })));
+    await db.insert(issues).values([
+      ...Array.from({ length: 55 }, (_, i) => ({ companyId, title: `Other ${i}`, status: "blocked" as const, assigneeAgentId: otherAgentId, updatedAt: new Date("2026-10-28T12:00:00.000Z") })),
+      { id: agentIssueId, companyId, title: "Agent match", status: "blocked" as const, assigneeAgentId: agentId, updatedAt: new Date("2026-10-27T12:00:00.000Z") },
+      { id: userIssueId, companyId, title: "User match", status: "blocked" as const, assigneeUserId: userId, updatedAt: new Date("2026-10-26T12:00:00.000Z") },
+      { id: unassignedIssueId, companyId, title: "Neither assigned", status: "blocked" as const, updatedAt: new Date("2026-10-25T12:00:00.000Z") },
+    ]);
+    const app = createApp(companyId);
+    const base = `/api/companies/${companyId}/issues`;
+    const selected = `agent:${agentId},user:${userId},unassigned`;
+    expect((await request(app).get(`${base}?view=compact&status=blocked&limit=50`).expect(200)).body).toHaveLength(50);
+    expect((await request(app).get(`${base}?view=compact&status=blocked&limit=50&assigneeAny=${selected}`).expect(200)).body.map((row: { id: string }) => row.id).sort()).toEqual([agentIssueId, userIssueId, unassignedIssueId].sort());
+    expect((await request(app).get(`${base}/count?attention=blocked&assigneeAny=${selected}`).expect(200)).body.count).toBe(3);
+    expect((await request(app).get(`${base}/count?attention=blocked&assigneeAny=user:me`).set("x-test-user-id", userId).expect(200)).body.count).toBe(1);
+    await request(app).get(`${base}?assigneeAny=agent:invalid`).expect(400);
+    await request(app).get(`${base}/count?attention=blocked&assigneeAny=user:invalid`).expect(400);
+  });
+
+  it("filters typed creators before paging and shares the blocked count predicate", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = randomUUID();
+    const agentIssueId = randomUUID();
+    const userIssueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Creator paging", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await seedCloudTenantMember(companyId, userId);
+    await db.insert(agents).values({ id: agentId, companyId, name: "Creator", role: "engineer", status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values([
+      ...Array.from({ length: 55 }, (_, i) => ({ companyId, title: `Other ${i}`, status: "blocked" as const, updatedAt: new Date("2026-10-28T12:00:00.000Z") })),
+      { id: agentIssueId, companyId, title: "Agent created", status: "blocked" as const, createdByAgentId: agentId, updatedAt: new Date("2026-10-27T12:00:00.000Z") },
+      { id: userIssueId, companyId, title: "User created", status: "blocked" as const, createdByUserId: userId, updatedAt: new Date("2026-10-26T12:00:00.000Z") },
+    ]);
+    const app = createApp(companyId);
+    const base = `/api/companies/${companyId}/issues`;
+    const creators = `agent:${agentId},user:${userId}`;
+    expect((await request(app).get(`${base}?view=compact&status=blocked&limit=50`).expect(200)).body).toHaveLength(50);
+    expect((await request(app).get(`${base}?view=compact&status=blocked&limit=50&createdByAny=${creators}`).expect(200)).body.map((row: { id: string }) => row.id).sort()).toEqual([agentIssueId, userIssueId].sort());
+    expect((await request(app).get(`${base}/count?attention=blocked&createdByAny=${creators}`).expect(200)).body.count).toBe(2);
+    expect((await request(app).get(`${base}/count?attention=blocked&createdByAny=user:me`).set("x-test-user-id", userId).expect(200)).body.count).toBe(1);
+    await request(app).get(`${base}?createdByAny=agent:invalid`).expect(400);
+    await request(app).get(`${base}/count?attention=blocked&createdByAny=user:invalid`).expect(400);
+  });
+
+  it("filters priority alternatives before paging and uses the same blocked count predicate", async () => {
+    const companyId = randomUUID();
+    const target = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Priority paging", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await db.insert(issues).values([
+      ...Array.from({ length: 55 }, (_, i) => ({
+        companyId, title: `Ordinary ${i}`, status: "blocked" as const,
+        priority: "medium" as const, updatedAt: new Date("2026-10-28T12:00:00.000Z"),
+      })),
+      { id: target, companyId, title: "Off-page critical", status: "blocked" as const,
+        priority: "critical" as const, updatedAt: new Date("2026-10-27T12:00:00.000Z") },
+    ]);
+    const app = createApp(companyId);
+    const path = `/api/companies/${companyId}/issues?view=compact&status=blocked&limit=50&sortField=updated&sortDir=desc`;
+    expect((await request(app).get(path).expect(200)).body).toHaveLength(50);
+    expect((await request(app).get(`${path}&priorities=critical,high`).expect(200)).body.map((row: { id: string }) => row.id)).toEqual([target]);
+    const count = `/api/companies/${companyId}/issues/count?attention=blocked&priorities=critical,high`;
+    expect((await request(app).get(count).expect(200)).body.count).toBe(1);
+    await request(app).get(`${path}&priorities=bogus`).expect(400);
+    await request(app).get(`${count}&priorities=bogus`).expect(400);
+  });
+
+  it("filters both-unassigned before paging, unlike agent-unassigned", async () => {
+    const companyId = randomUUID();
+    const target = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Both unassigned", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await db.insert(issues).values([
+      ...Array.from({ length: 55 }, (_, i) => ({
+        id: randomUUID(), companyId, title: `User assigned ${i}`, status: "todo" as const,
+        priority: "medium" as const, assigneeUserId: "cloud-user-1",
+        updatedAt: new Date("2026-10-28T12:00:00.000Z"),
+      })),
+      { id: target, companyId, title: "Neither assigned", status: "todo" as const,
+        priority: "medium" as const, updatedAt: new Date("2026-10-27T12:00:00.000Z") },
+      { companyId, title: "User-owned blocked", status: "blocked" as const,
+        assigneeUserId: "cloud-user-1" },
+      { companyId, title: "Unowned blocked", status: "blocked" as const },
+    ]);
+    const app = createApp(companyId);
+    const path = `/api/companies/${companyId}/issues?view=compact&status=todo&assigneeAgentId=null&limit=50&sortField=updated&sortDir=desc`;
+    expect((await request(app).get(path).expect(200)).body).toHaveLength(50);
+    const both = await request(app).get(`${path}&unassignedBoth=true`).expect(200);
+    expect(both.body.map((issue: { id: string }) => issue.id)).toEqual([target]);
+    const blockedCount = `/api/companies/${companyId}/issues/count?attention=blocked&assigneeAgentId=null`;
+    expect((await request(app).get(blockedCount).expect(200)).body.count).toBe(2);
+    expect((await request(app).get(`${blockedCount}&unassignedBoth=true`).expect(200)).body.count).toBe(1);
+    await request(app).get(`${blockedCount}&unassignedBoth=maybe`).expect(400);
+    await request(app).get(`${path}&unassignedBoth=maybe`).expect(400);
+  });
 
   it("returns only unassigned issues for assigneeAgentId=null", async () => {
     const companyId = randomUUID();
@@ -634,14 +741,19 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
     });
 
     const app = createApp(companyId);
-    for (let index = 0; index < ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES + 5; index += 1) {
-      const res = await request(app)
-        .get(`/api/companies/${companyId}/issues`)
-        .query({ view: "compact", limit: "20", q: `cache-key-${index}` });
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    // Hold the cache clock steady: slow CI can otherwise expire entries during 261 requests.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      for (let index = 0; index < ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES + 5; index += 1) {
+        const res = await request(app)
+          .get(`/api/companies/${companyId}/issues`)
+          .query({ view: "compact", limit: "20", q: `cache-key-${index}` });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+      }
+      expect(__getIssueListResponseCacheSizeForTests()).toBe(ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES);
+    } finally {
+      now.mockRestore();
     }
-
-    expect(__getIssueListResponseCacheSizeForTests()).toBe(ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES);
   });
 
   it("logs request_storm_detected for identical in-flight compact issue-list fanout without query values", async () => {

@@ -2,7 +2,7 @@ import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStat
 import { budgetService } from "./budgets.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
-import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { approvalComments, approvals } from "@paperclipai/db";
 import { unprocessable } from "../errors.js";
@@ -22,13 +22,25 @@ export function approvalRecords(db: Db) {
     };
   }
 
+  const listConditions = (companyId: string, status?: string, readCondition?: SQL<boolean>) => {
+    const conditions = [eq(approvals.companyId, companyId)];
+    if (status) conditions.push(eq(approvals.status, status));
+    if (readCondition) conditions.push(readCondition);
+    return conditions;
+  };
+
   return {
     getExistingApproval, resolveApproval,
-    list: (companyId: string, status?: string, readCondition?: SQL<boolean>) => {
-      const conditions = [eq(approvals.companyId, companyId)];
-      if (status) conditions.push(eq(approvals.status, status));
-      if (readCondition) conditions.push(readCondition);
-      return db.select().from(approvals).where(and(...conditions));
+    count: async (companyId: string, status?: string, readCondition?: SQL<boolean>): Promise<number> => {
+      const [row] = await db.select({ total: sql<number>`count(*)` })
+        .from(approvals).where(and(...listConditions(companyId, status, readCondition)));
+      return Number(row?.total ?? 0);
+    },
+    list: (companyId: string, status?: string, readCondition?: SQL<boolean>, page?: { limit?: number; offset?: number }) => {
+      const query = db.select().from(approvals).where(and(...listConditions(companyId, status, readCondition)));
+      return page?.limit !== undefined
+        ? query.orderBy(desc(approvals.createdAt), desc(approvals.id)).limit(page.limit).offset(page.offset ?? 0)
+        : query;
     },
 
     getById: (id: string) =>

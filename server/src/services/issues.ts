@@ -1802,6 +1802,9 @@ export function parseStatusFilter(
 export interface IssueFilters {
   attention?: "blocked";
   status?: string | readonly string[];
+  priorities?: string[];
+  createdByAny?: string[];
+  assigneeAny?: string[];
   /**
    * Filter by assignee agent ID.
    * - `string` (UUID): match issues assigned to that agent.
@@ -1812,6 +1815,7 @@ export interface IssueFilters {
    *   also normalises it for direct callers.
    */
   assigneeAgentId?: string | null;
+  unassignedBoth?: boolean;
   participantAgentId?: string;
   assigneeUserId?: string;
   touchedByUserId?: string;
@@ -6271,6 +6275,25 @@ function assertValidAssigneeAgentFilter(
   }
 }
 
+function issueCreatorAnyCondition(creators: string[]): SQL {
+  const agents = creators.filter((id) => id.startsWith("agent:")).map((id) => id.slice(6));
+  const users = creators.filter((id) => id.startsWith("user:")).map((id) => id.slice(5));
+  return or(
+    agents.length ? inArray(issues.createdByAgentId, agents) : undefined,
+    users.length ? inArray(issues.createdByUserId, users) : undefined,
+  )!;
+}
+
+function issueAssigneeAnyCondition(assignees: string[]): SQL {
+  const agents = assignees.filter((id) => id.startsWith("agent:")).map((id) => id.slice(6));
+  const users = assignees.filter((id) => id.startsWith("user:")).map((id) => id.slice(5));
+  return or(
+    agents.length ? inArray(issues.assigneeAgentId, agents) : undefined,
+    users.length ? inArray(issues.assigneeUserId, users) : undefined,
+    assignees.includes("unassigned") ? and(isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId)) : undefined,
+  )!;
+}
+
 async function blockedInboxIssueConditions(
   dbOrTx: any,
   companyId: string,
@@ -6323,6 +6346,10 @@ async function blockedInboxIssueConditions(
         : inArray(issues.status, statuses),
     );
   }
+  if (filters?.priorities?.length)
+    conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
+  if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
+  if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
   const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
     filters?.assigneeAgentId,
   );
@@ -6332,6 +6359,8 @@ async function blockedInboxIssueConditions(
   } else if (assigneeAgentFilter) {
     conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
   }
+  if (filters?.unassignedBoth)
+    conditions.push(isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId));
   if (filters?.participantAgentId)
     conditions.push(
       participatedByAgentCondition(companyId, filters.participantAgentId),
@@ -6401,6 +6430,77 @@ async function blockedInboxIssueConditions(
   }
 
   return { conditions, contextUserId };
+}
+
+async function dashboardRecoveryIssueIds(
+  dbOrTx: any,
+  companyId: string,
+  issueIds: string[],
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  if (issueIds.length === 0) return result;
+  const runIssueId = sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
+  for (const ids of chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const [actions, retries] = await Promise.all([
+      dbOrTx.select({ issueId: issueRecoveryActions.sourceIssueId })
+        .from(issueRecoveryActions)
+        .where(and(
+          eq(issueRecoveryActions.companyId, companyId),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          inArray(issueRecoveryActions.sourceIssueId, ids),
+        )),
+      dbOrTx.select({ issueId: runIssueId, status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
+          isNotNull(heartbeatRuns.scheduledRetryReason),
+          inArray(runIssueId, ids),
+        ))
+        .orderBy(
+          sql`case ${heartbeatRuns.status} when 'running' then 0 when 'queued' then 1 else 2 end`,
+          asc(heartbeatRuns.scheduledRetryAt),
+          asc(heartbeatRuns.createdAt),
+          asc(heartbeatRuns.id),
+        ),
+    ]);
+    for (const row of actions as Array<{ issueId: string }>) result.add(row.issueId);
+    const seenRetryIssues = new Set<string>();
+    for (const row of retries as Array<{ issueId: string; status: string }>) {
+      if (seenRetryIssues.has(row.issueId)) continue;
+      seenRetryIssues.add(row.issueId);
+      if (row.status !== "running") result.add(row.issueId);
+    }
+  }
+  return result;
+}
+
+function isDashboardRecoveryIssue(
+  issueId: string,
+  attention: IssueBlockedInboxAttention,
+  recoveryIds: Set<string>,
+): boolean {
+  return recoveryIds.has(issueId)
+    || attention.state === "recovery_open"
+    || attention.reason === "open_recovery_issue";
+}
+
+function matchesDashboardIssueKind(
+  issueId: string,
+  attention: IssueBlockedInboxAttention,
+  recoveryIds: Set<string>,
+  kind: "recovery" | "blocked" | "decision",
+): boolean {
+  const recovery = isDashboardRecoveryIssue(issueId, attention, recoveryIds);
+  if (kind === "recovery") return recovery;
+  if (recovery) return false;
+  const decision = attention.state === "awaiting_decision"
+    || attention.reason === "pending_board_decision"
+    || attention.reason === "pending_user_decision";
+  if (kind === "decision") return decision;
+  if (decision) return false;
+  return attention.reason === "blocked_chain_stalled"
+    || ["board", "user", "external", "unknown"].includes(attention.owner.type);
 }
 
 async function listBlockedInboxIssues(
@@ -6636,6 +6736,29 @@ async function countBlockedInboxIssues(
       return count;
     return count + 1;
   }, 0);
+}
+
+/** Server-only identities for exact mixed-source Board counts. Never send the
+ * entire issue set to the Dashboard just to deduplicate its paged native feed. */
+export async function dashboardAttentionIssueIds(dbOrTx: any, companyId: string) {
+  const { conditions } = await blockedInboxIssueConditions(dbOrTx, companyId, { attention: "blocked" });
+  const rows = (await dbOrTx.select().from(issues).where(and(...conditions))) as IssueRow[];
+  const result = {
+    blocked: new Set<string>(),
+    decision: new Set<string>(),
+    recovery: new Set<string>(),
+  };
+  if (rows.length === 0) return result;
+  const attentionByIssueId = await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows);
+  const recoveryIds = await dashboardRecoveryIssueIds(dbOrTx, companyId, rows.map((row) => row.id));
+  for (const row of rows) {
+    const attention = attentionByIssueId.get(row.id);
+    if (!attention) continue;
+    for (const kind of ["blocked", "decision", "recovery"] as const) {
+      if (matchesDashboardIssueKind(row.id, attention, recoveryIds, kind)) result[kind].add(row.id);
+    }
+  }
+  return result;
 }
 
 export async function readIssueCommentRunLogText(run: {
@@ -8107,11 +8230,17 @@ export function issueService(db: Db) {
       } else if (statuses.length > 1) {
         conditions.push(inArray(issues.status, statuses));
       }
+      if (filters?.priorities?.length)
+        conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
+      if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
+      if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
       if (assigneeAgentFilter === null) {
         conditions.push(isNull(issues.assigneeAgentId));
       } else if (assigneeAgentFilter) {
         conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
       }
+      if (filters?.unassignedBoth)
+        conditions.push(isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId));
       if (filters?.participantAgentId) {
         conditions.push(
           participatedByAgentCondition(companyId, filters.participantAgentId),
@@ -8388,6 +8517,10 @@ export function issueService(db: Db) {
         conditions.push(eq(issues.status, statuses[0]!));
       else if (statuses.length > 1)
         conditions.push(inArray(issues.status, statuses));
+      if (filters?.priorities?.length)
+        conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
+      if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
+      if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
       const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
         filters?.assigneeAgentId,
       );
@@ -8397,6 +8530,8 @@ export function issueService(db: Db) {
       } else if (assigneeAgentFilter) {
         conditions.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
       }
+      if (filters?.unassignedBoth)
+        conditions.push(isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId));
       if (filters?.assigneeUserId)
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       if (filters?.projectId)

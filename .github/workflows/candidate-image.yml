@@ -23,15 +23,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push production image (amd64)
+      - name: Build and push candidate image (amd64)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           target: production
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/paperclip-candidate:v2026.1023.0
+          tags: ghcr.io/${{ github.repository_owner }}/paperclip-candidate:ui-perf-${{ github.sha }}
           cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/paperclip-candidate:buildcache
           cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/paperclip-candidate:buildcache,mode=max
-      - name: Report
-        run: echo "pushed ghcr.io/${{ github.repository_owner }}/paperclip-candidate:v2026.1023.0"
+      - name: Report immutable candidate identity
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/paperclip-candidate:ui-perf-${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: printf 'pushed %s\ndigest %s\n' "$IMAGE" "$DIGEST"

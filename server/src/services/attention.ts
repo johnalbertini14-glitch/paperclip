@@ -49,10 +49,12 @@ import type {
 } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
+import { memoAttentionRunProjection } from "./attention-run-projection.js";
 import { budgetService } from "./budgets.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
   BLOCKER_ATTENTION_MAX_NODES,
+  dashboardAttentionIssueIds,
   issueService,
 } from "./issues.js";
 import { executionIssueCondition } from "./issue-visibility.js";
@@ -1730,42 +1732,41 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const hasUnresolvedFailedKey = failedIssueIds.some((id) => id === null);
       const failedRunKeyScope = or(
         failedIssueIdValues.length > 0 ? inArray(failedRunIssueId, failedIssueIdValues) : undefined,
-        failedIssueIdValues.length > 0 ? inArray(failedRunTaskId, failedIssueIdValues) : undefined,
+        failedIssueIdValues.length > 0 ? and(sql`${failedRunIssueId} is null`, inArray(failedRunTaskId, failedIssueIdValues)) : undefined,
         hasUnresolvedFailedKey
           ? sql`(${failedRunIssueId} = '' or (${failedRunIssueId} is null and (${failedRunTaskId} is null or ${failedRunTaskId} = '')))`
           : undefined,
       );
+      // Resolve the same issueId-first key as readRunIssueId, then return only
+      // the latest timestamp per agent/key instead of transferring retry history.
+      const resolvedRunKey = sql<string | null>`case when ${failedRunIssueId} is not null then nullif(${failedRunIssueId}, '') else nullif(${failedRunTaskId}, '') end`;
+      const newerRunsQuery = oldestFailedRunCreatedAt && failedAgentIds.length > 0
+        ? memoAttentionRunProjection(db, companyId, JSON.stringify([
+          [...failedAgentIds].sort(), [...failedIssueIdValues].sort(),
+          hasUnresolvedFailedKey, oldestFailedRunCreatedAt.toISOString(),
+        ]), () => db
+          .select({
+            agentId: heartbeatRuns.agentId,
+            runKey: resolvedRunKey,
+            createdAt: sql<Date>`max(${heartbeatRuns.createdAt})`.mapWith(heartbeatRuns.createdAt),
+          })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.agentId, failedAgentIds),
+            gt(heartbeatRuns.createdAt, oldestFailedRunCreatedAt),
+            failedRunKeyScope,
+          ))
+          .groupBy(heartbeatRuns.agentId, resolvedRunKey))
+        : null;
       const [failedIssueMap, failedImageMap, newerRuns] = await Promise.all([
-        issueSummaryMap(
-          db,
-          companyId,
-          failedIssueIds,
-          readCondition,
-        ),
+        issueSummaryMap(db, companyId, failedIssueIds, readCondition),
         issueImageMap(db, companyId, failedIssueIds, readCondition),
-        oldestFailedRunCreatedAt && failedAgentIds.length > 0
-          ? db
-            .select({
-              agentId: heartbeatRuns.agentId,
-              createdAt: heartbeatRuns.createdAt,
-              // Project just the ids readRunIssueId needs; pulling the whole
-              // context_snapshot detoasts megabytes per feed build.
-              runIssueId: failedRunIssueId,
-              runTaskId: failedRunTaskId,
-            })
-            .from(heartbeatRuns)
-            .where(and(
-              eq(heartbeatRuns.companyId, companyId),
-              inArray(heartbeatRuns.agentId, failedAgentIds),
-              gt(heartbeatRuns.createdAt, oldestFailedRunCreatedAt),
-              failedRunKeyScope,
-            ))
-          : Promise.resolve([]),
+        newerRunsQuery ?? Promise.resolve([]),
       ]);
       const latestRunCreatedAtByKey = new Map<string, Date>();
       for (const newerRun of newerRuns) {
-        const newerRunIssueId = readRunIssueId({ issueId: newerRun.runIssueId, taskId: newerRun.runTaskId });
-        const newerRunKey = `${newerRun.agentId}:${newerRunIssueId ?? ""}`;
+        const newerRunKey = `${newerRun.agentId}:${newerRun.runKey ?? ""}`;
         const latestCreatedAt = latestRunCreatedAtByKey.get(newerRunKey);
         if (!latestCreatedAt || newerRun.createdAt > latestCreatedAt) {
           latestRunCreatedAtByKey.set(newerRunKey, newerRun.createdAt);
@@ -1955,6 +1956,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         if (activitySince != null && activity < activitySince) return false;
         if (activityUntil != null && activity > activityUntil) return false;
         if (queueKey && !item.queues.some((queue) => queue.key === queueKey)) return false;
+        if (options.sourceKind && item.sourceKind !== options.sourceKind) return false;
+        if (options.sourceKinds && !options.sourceKinds.includes(item.sourceKind)) return false;
         return true;
       });
 
@@ -2032,6 +2035,27 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const countsBySourceKind = emptyCounts();
       for (const item of rankedItems) countsBySourceKind[item.sourceKind] += 1;
 
+      // Count the complete, filtered feed before pagination; issue facets are
+      // disjoint, while native interaction rows remain distinct decisions.
+      let dashboardCounts: AttentionFeed["dashboardCounts"];
+      if (options.dashboardCounts && !options.cursor) {
+        const issueIds = await dashboardAttentionIssueIds(db, companyId);
+        const covered = new Set([...issueIds.blocked, ...issueIds.decision, ...issueIds.recovery]);
+        const native = rankedItems.filter((item) =>
+          (item.sourceKind === "issue_thread_interaction"
+            || !(item.subject.kind === "issue" && covered.has(item.subject.id)))
+          && !(item.sourceKind === "recovery_action" && item.relatedIssue && issueIds.recovery.has(item.relatedIssue.id)));
+        const decisionKinds = new Set<AttentionSourceKind>([
+          "issue_thread_interaction", "decision", "review", "join_request", "agent_error_alert", "budget_alert",
+        ]);
+        const recoveryKinds = new Set<AttentionSourceKind>(["recovery_action", "failed_run"]);
+        dashboardCounts = {
+          blocked: issueIds.blocked.size,
+          decision: issueIds.decision.size + native.filter((item) => decisionKinds.has(item.sourceKind)).length,
+          recovery: issueIds.recovery.size + native.filter((item) => recoveryKinds.has(item.sourceKind)).length,
+        };
+      }
+
       return {
         companyId,
         generatedAt: new Date().toISOString(),
@@ -2043,6 +2067,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         deskBadgeCount: rankedItems.filter((item) => isNewToday(item, now) || isDecideNow(item, now)).length,
         nextCursor,
         countsBySourceKind,
+        ...(dashboardCounts ? { dashboardCounts } : {}),
         items,
       };
     },

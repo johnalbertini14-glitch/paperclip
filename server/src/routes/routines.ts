@@ -146,11 +146,32 @@ export function routineRoutes(
     });
   }
 
+  router.get("/companies/:companyId/routines/count", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
+    if (req.query.failedLatest !== undefined && req.query.failedLatest !== "true") throw badRequest("Invalid failedLatest");
+    const count = await svc.count(companyId, { projectId, failedLatest: req.query.failedLatest === "true" });
+    res.json({ count });
+  });
+
   router.get("/companies/:companyId/routines", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
-    const result = await svc.list(companyId, { projectId });
+    const parsePageNumber = (value: unknown, name: string, minimum: number) => {
+      if (value === undefined) return undefined;
+      if (typeof value !== "string" || !/^\d+$/.test(value)) throw badRequest(`Invalid ${name}`);
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < minimum) throw badRequest(`Invalid ${name}`);
+      return parsed;
+    };
+    const limit = parsePageNumber(req.query.limit, "limit", 1);
+    if (limit !== undefined && limit > 50) throw badRequest("Invalid limit");
+    const offset = parsePageNumber(req.query.offset, "offset", 0);
+    if (offset !== undefined && limit === undefined) throw badRequest("offset requires limit");
+    if (req.query.failedLatest !== undefined && req.query.failedLatest !== "true") throw badRequest("Invalid failedLatest");
+    const result = await svc.list(companyId, { projectId, limit, offset, ...(req.query.failedLatest === "true" ? { failedLatest: true } : {}) });
     res.json(result);
   });
 

@@ -135,6 +135,11 @@ const support = await getEmbeddedPostgresTestSupport();
       // company run since the oldest exhausted run.
       expect(text).toMatch(/->>\s*'issueId'\s+in\s*\(/i);
       expect(text).toMatch(/->>\s*'taskId'\s+in\s*\(/i);
+      expect(text).toMatch(/group by/i);
+      expect(text).toMatch(/max\(/i);
+      expect(text).toMatch(/case when/i);
+      // Task IDs only win when issueId is absent, including when both are set.
+      expect(text).toMatch(/->>\s*'issueId'\s+is null/i);
       // The agent/time filters stay in place.
       expect(text).toMatch(/"agent_id" in \(/i);
       expect(text).toMatch(/"created_at" >/i);
@@ -170,5 +175,23 @@ const support = await getEmbeddedPostgresTestSupport();
     // Existing fixture has only one newer run for this agent: issue B.
     // No newer run matches failed issue A or the newly added null key.
     expect(rows).toHaveLength(0);
+  }, 30_000);
+
+  it("groups a same-agent newer retry and suppresses only its failed key", async () => {
+    await db.insert(heartbeatRuns).values([
+      { id: randomUUID(), companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: failedIssueIds[0] }, createdAt: new Date("2026-01-06T00:00:00.000Z") },
+      { id: randomUUID(), companyId, agentId, status: "succeeded",
+        contextSnapshot: { issueId: failedIssueIds[0] }, createdAt: new Date("2026-01-07T00:00:00.000Z") },
+    ]);
+    trackedSql = [];
+    const feed = await attentionService(db as never).list(companyId,
+      { includeDismissed: true, all: true, allowUnscopedAll: true });
+    const failedRunItems = feed.items.filter((item) => item.sourceKind === "failed_run");
+    expect(failedRunItems).toHaveLength(1); // The separate unresolved failed key remains.
+    const query = newerRunQueries()[0]!;
+    const rows = await (db as any).$client.unsafe(query.text, query.params);
+    expect(rows).toHaveLength(1); // Two retries transferred as one grouped key.
+    expect(new Date(rows[0].max).toISOString()).toBe("2026-01-07T00:00:00.000Z");
   }, 30_000);
 });

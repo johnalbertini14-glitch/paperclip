@@ -274,4 +274,29 @@ describeEmbeddedPostgres("dashboard service", () => {
     // process_lost kills that recovered must not leak into the failed breakdown.
     expect(bucket?.failedByErrorCode.process_lost).toBeUndefined();
   });
+
+  it("does not treat a foreign company's successful retry as recovery", async () => {
+    const companyId = randomUUID();
+    const foreignCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const foreignAgentId = randomUUID();
+    const failedId = randomUUID();
+    const day = utcDay(-2);
+    await db.insert(companies).values([
+      { id: companyId, name: "Local recovery", issuePrefix: "LRC" },
+      { id: foreignCompanyId, name: "Foreign recovery", issuePrefix: "FRC" },
+    ]);
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Local", role: "engineer", adapterType: "codex_local" },
+      { id: foreignAgentId, companyId: foreignCompanyId, name: "Foreign", role: "engineer", adapterType: "codex_local" },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      { id: failedId, companyId, agentId, status: "failed", createdAt: day },
+      { id: randomUUID(), companyId: foreignCompanyId, agentId: foreignAgentId,
+        status: "succeeded", retryOfRunId: failedId, createdAt: day },
+    ]);
+    const bucket = (await dashboardService(db).summary(companyId)).runActivity
+      .find((row) => row.date === utcDateKey(day));
+    expect(bucket).toMatchObject({ failed: 1, recovered: 0, total: 1 });
+  });
 });

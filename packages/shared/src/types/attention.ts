@@ -85,6 +85,8 @@ export type AttentionSortMode = "activity" | "decide";
 export interface AttentionFeedQuery {
   includeDismissed?: boolean;
   archived?: boolean;
+  sourceKind?: AttentionSourceKind;
+  sourceKinds?: AttentionSourceKind[];
   /** Return the complete filtered snapshot in one response. */
   all?: boolean;
   activitySince?: string;
@@ -93,6 +95,7 @@ export interface AttentionFeedQuery {
   sort?: AttentionSortMode;
   cursor?: string;
   limit?: number;
+  dashboardCounts?: boolean;
 }
 
 export interface AttentionDetailImage {
@@ -273,5 +276,6 @@ export interface AttentionFeed {
   deskBadgeCount: number;
   nextCursor: string | null;
   countsBySourceKind: Record<AttentionSourceKind, number>;
+  dashboardCounts?: { decision: number; recovery: number; blocked: number };
   items: AttentionItem[];
 }
