@@ -1356,6 +1356,55 @@ describe("agent permission routes", () => {
     expect(mockAgentService.list).not.toHaveBeenCalled();
   });
 
+  it("omits inline prompt bodies from the summary agent list view only", async () => {
+    mockAgentService.list.mockResolvedValue([
+      {
+        ...baseAgent,
+        adapterConfig: {
+          command: "pnpm agent:run",
+          model: "gpt-test",
+          promptTemplate: "large inline prompt body",
+          bootstrapPromptTemplate: "large bootstrap body",
+          env: { PLAIN_VALUE: { type: "plain", value: "summary-value-must-not-leak" } },
+        },
+      },
+      { ...baseAgent, id: "33333333-3333-4333-8333-333333333334", adapterConfig: { model: "plain" } },
+    ]);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const summary = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get(`/api/companies/${companyId}/agents`)
+      .query({ view: "summary" }));
+    expect(summary.status).toBe(200);
+    expect(summary.body[0].adapterConfig).toEqual({
+      command: "pnpm agent:run",
+      model: "gpt-test",
+      env: { PLAIN_VALUE: { type: "plain", value: "***REDACTED***" } },
+    });
+    expect(summary.body[1].adapterConfig).toEqual({ model: "plain" });
+
+    const full = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+    expect(full.status).toBe(200);
+    expect(full.body[0].adapterConfig).toMatchObject({
+      promptTemplate: "large inline prompt body",
+      bootstrapPromptTemplate: "large bootstrap body",
+    });
+    const { adapterConfig: _summaryConfig, ...summaryRest } = summary.body[0];
+    const { adapterConfig: _fullConfig, ...fullRest } = full.body[0];
+    expect(summaryRest).toEqual(fullRest);
+
+    const invalid = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get(`/api/companies/${companyId}/agents`)
+      .query({ view: "full" }));
+    expect(invalid.status).toBe(400);
+  });
+
   it("normalizes direct agent creation to disable timer heartbeats by default", async () => {
     const app = await createApp({
       type: "board",

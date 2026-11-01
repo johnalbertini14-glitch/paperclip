@@ -10,6 +10,7 @@ const mockAgentService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   buildRunOutputSilence: vi.fn(),
+  buildRunOutputSilenceForRuns: vi.fn(),
   decorateActiveRunStatus: vi.fn(),
   getRunIssueSummary: vi.fn(),
   getActiveRunIssueSummaryForAgent: vi.fn(),
@@ -329,6 +330,7 @@ describe("agent live run routes", () => {
     });
     mockInstanceSettingsService.listCompanyIds.mockResolvedValue(["company-1"]);
     mockHeartbeatService.buildRunOutputSilence.mockResolvedValue(null);
+    mockHeartbeatService.buildRunOutputSilenceForRuns.mockImplementation(async (runs: unknown[]) => runs.map(() => null));
     mockHeartbeatService.decorateActiveRunStatus.mockImplementation((run) => ({
       ...run,
       currentStatusMessage: null,
@@ -351,6 +353,7 @@ describe("agent live run routes", () => {
       null,
     );
     mockHeartbeatService.buildRunOutputSilence.mockResolvedValue(null);
+    mockHeartbeatService.buildRunOutputSilenceForRuns.mockImplementation(async (runs: unknown[]) => runs.map(() => null));
     mockHeartbeatService.getRunLogAccess.mockResolvedValue({
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
@@ -705,9 +708,9 @@ describe("agent live run routes", () => {
     expect(res.body).toHaveLength(50);
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalledTimes(1);
     expect(mockRunSecretRedactionRegistry.redactForRun).not.toHaveBeenCalled();
-    expect(mockHeartbeatService.buildRunOutputSilence).toHaveBeenCalledTimes(
-      50,
-    );
+    expect(mockHeartbeatService.buildRunOutputSilenceForRuns).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatService.buildRunOutputSilenceForRuns.mock.calls[0]?.[0]).toHaveLength(50);
+    expect(mockHeartbeatService.buildRunOutputSilence).not.toHaveBeenCalled();
   });
 
   it("treats explicit zero or invalid live run limit as the capped default", async () => {

@@ -3398,7 +3398,10 @@ registry.registerPath({
   path: "/api/companies/{companyId}/agents",
   tags: ["agents"],
   summary: "List agents in a company",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ view: z.enum(["summary"]).optional() }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 

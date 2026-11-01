@@ -55,6 +55,10 @@ export interface WatchdogRunReader {
   findRunForCompany(companyId: string, runId: string): Promise<RunSnapshot | null>;
   findLatestDecision(companyId: string, runId: string, now: Date): Promise<FindLatestDecisionResult>;
   findOpenStaleRunEvaluation(companyId: string, runId: string): Promise<EvaluationIssueSnapshot | null>;
+  /** Batched `findLatestDecision`; one entry per requested run id. */
+  findLatestDecisionsForRuns(companyId: string, runIds: string[], now: Date): Promise<Map<string, FindLatestDecisionResult>>;
+  /** Batched `findOpenStaleRunEvaluation`; runs without an open evaluation are absent. */
+  findOpenStaleRunEvaluationsForRuns(companyId: string, runIds: string[]): Promise<Map<string, EvaluationIssueSnapshot>>;
   findLatestSameRunTerminalEvidence(
     companyId: string,
     input: FindLatestSameRunTerminalEvidenceInput,

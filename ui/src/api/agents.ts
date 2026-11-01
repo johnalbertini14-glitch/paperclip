@@ -117,7 +117,8 @@ export const agentsApi = {
   adoptAiConnection: (agentId: string, interactionId: string, connectionId: string, companyId: string) =>
     api.post<ConnectionIntentInteraction>(withCompanyScope(`/agents/${agentId}/connection-intents/${interactionId}/adopt`, companyId), { connectionId }),
 
-  list: (companyId: string) => api.get<Agent[]>(`/companies/${companyId}/agents`),
+  // The summary view omits inline prompt bodies; the agent detail endpoint still returns them.
+  list: (companyId: string) => api.get<Agent[]>(`/companies/${companyId}/agents?view=summary`),
   org: (companyId: string) => api.get<OrgNode[]>(`/companies/${companyId}/org`),
   listConfigurations: (companyId: string) =>
     api.get<Record<string, unknown>[]>(`/companies/${companyId}/agent-configurations`),

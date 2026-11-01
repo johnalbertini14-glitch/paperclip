@@ -1196,7 +1196,7 @@ describe("Inbox toolbar", () => {
   });
 
   it.each([true, false].flatMap((streamlined) => ["mine", "recent", "unread"].map((tab) => ({ streamlined, tab }))))(
-    "pre-filters persisted workspace selection before paging on $tab (streamlined=$streamlined)",
+    "drops a persisted workspace selection before paging on $tab (streamlined=$streamlined)",
     async ({ streamlined, tab }) => {
       routerMock.location.pathname = `/inbox/${tab}`;
       apiMocks.experimentalSettings.mockResolvedValue({ enableIsolatedWorkspaces: true, enableStreamlinedUi: streamlined });
@@ -1208,15 +1208,17 @@ describe("Inbox toolbar", () => {
         id: `workspace-${index}`, identifier: `PAP-${index + 1}`, title: `Workspace task ${index}`, isUnreadForMe: true,
       }));
       const offPage = createIssue({ id: "workspace-50", identifier: "PAP-51", title: "Off-page workspace match", isUnreadForMe: true });
+      // The filter menu no longer offers Workspace, so a saved selection is
+      // dropped on load and must not reach the server or hide tasks.
       apiMocks.issuesList.mockImplementation((_companyId: string, filters: { workspaceIds?: string; offset?: number }) =>
-        Promise.resolve(filters.workspaceIds === "workspace-a,workspace-b" ? filters.offset === 50 ? [offPage] : first : []));
+        Promise.resolve(filters.workspaceIds === undefined ? filters.offset === 50 ? [offPage] : first : []));
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } });
       const root = createRoot(container);
       try {
         await act(async () => root.render(<QueryClientProvider client={queryClient}><Inbox /></QueryClientProvider>));
         await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledTimes(1));
         expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({
-          touchedByUserId: "me", workspaceIds: "workspace-a,workspace-b", limit: 50, offset: 0,
+          touchedByUserId: "me", workspaceIds: undefined, limit: 50, offset: 0,
         }), expect.anything());
         await vi.waitFor(() => expect(container.textContent).toContain("Workspace task 0"));
         const label = tab === "mine" ? "Load more tasks" : "Load more recent tasks";
@@ -1224,7 +1226,7 @@ describe("Inbox toolbar", () => {
           .find((button) => button.textContent === label)!.click());
         await vi.waitFor(() => expect(container.textContent).toContain("Off-page workspace match"));
         expect(apiMocks.issuesList.mock.calls.at(-1)?.[1]).toEqual(expect.objectContaining({
-          workspaceIds: "workspace-a,workspace-b", limit: 50, offset: 50,
+          workspaceIds: undefined, limit: 50, offset: 50,
         }));
         expect(container.textContent).not.toContain(label);
       } finally {
@@ -1234,7 +1236,7 @@ describe("Inbox toolbar", () => {
     },
   );
 
-  it.each([true, false])("does not show an unfiltered workspace match on Mine (streamlined=%s)", async (streamlined) => {
+  it.each([true, false])("does not let a dropped workspace selection hide tasks on Mine (streamlined=%s)", async (streamlined) => {
     routerMock.location.pathname = "/inbox/mine";
     apiMocks.experimentalSettings.mockResolvedValue({ enableIsolatedWorkspaces: true, enableStreamlinedUi: streamlined });
     const viewState = { issueFilters: { workspaces: ["workspace-a"] } };
@@ -1242,14 +1244,14 @@ describe("Inbox toolbar", () => {
     localStorage.setItem(taskCollectionPreferencesStorageKey({ companyId: "company-1", collectionKey: "inbox" }),
       JSON.stringify({ version: 1, companyId: "company-1", collectionKey: "inbox", viewState, columns: [] }));
     apiMocks.issuesList.mockImplementation((_companyId: string, filters: { workspaceIds?: string }) =>
-      Promise.resolve(filters.workspaceIds === "workspace-a" ? [] : [createIssue({ title: "Unfiltered workspace false match" })]));
+      Promise.resolve(filters.workspaceIds === undefined ? [createIssue({ title: "Task outside the saved workspace" })] : []));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } });
     const root = createRoot(container);
     try {
       await act(async () => root.render(<QueryClientProvider client={queryClient}><Inbox /></QueryClientProvider>));
       await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledTimes(1));
-      expect(apiMocks.issuesList.mock.calls[0][1]).toEqual(expect.objectContaining({ workspaceIds: "workspace-a", limit: 50, offset: 0 }));
-      expect(container.textContent).not.toContain("Unfiltered workspace false match");
+      expect(apiMocks.issuesList.mock.calls[0][1]).toEqual(expect.objectContaining({ workspaceIds: undefined, limit: 50, offset: 0 }));
+      await vi.waitFor(() => expect(container.textContent).toContain("Task outside the saved workspace"));
       expect(container.textContent).not.toContain("Load more tasks");
     } finally {
       act(() => root.unmount());

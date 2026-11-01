@@ -178,7 +178,11 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
   async function buildSummary(runId: string, now: Date) {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (!run) throw new Error(`Missing test run ${runId}`);
-    return recoveryService(db, { enqueueWakeup: vi.fn() }).buildRunOutputSilence(run, now);
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn() });
+    const single = await recovery.buildRunOutputSilence(run, now);
+    // The live-runs list path must match the per-run path exactly.
+    await expect(recovery.buildRunOutputSilenceForRuns([run], now)).resolves.toEqual([single]);
+    return single;
   }
 
   async function expectNoReviewArtifacts(input: {
@@ -259,6 +263,52 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, recursive.companyId))).toHaveLength(0);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, recursive.companyId))).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("batches output silence for many runs with the same per-run decisions and evaluations", async () => {
+    const now = new Date("2026-04-22T20:00:00.000Z");
+    const ageMs = ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000;
+    const snoozed = await seedRunningRun({ now, ageMs });
+    const dismissed = await seedRunningRun({ now, ageMs });
+    const plain = await seedRunningRun({ now, ageMs });
+    const at = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+    await db.insert(heartbeatRunWatchdogDecisions).values([
+      { companyId: snoozed.companyId, runId: snoozed.runId, decision: "continue", snoozedUntil: at(30), createdAt: at(-20) },
+      { companyId: snoozed.companyId, runId: snoozed.runId, decision: "snooze", snoozedUntil: at(90), createdAt: at(-10) },
+      { companyId: snoozed.companyId, runId: snoozed.runId, decision: "snooze", snoozedUntil: at(-1), createdAt: at(-5) },
+      { companyId: dismissed.companyId, runId: dismissed.runId, decision: "snooze", snoozedUntil: at(60), createdAt: at(-10) },
+      { companyId: dismissed.companyId, runId: dismissed.runId, decision: "dismissed_false_positive", createdAt: at(-30) },
+    ]);
+    const evaluationIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: evaluationIssueId,
+      companyId: dismissed.companyId,
+      title: "Open silent-run evaluation",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: dismissed.managerId,
+      issueNumber: 2,
+      identifier: `${dismissed.issuePrefix}-2`,
+      originKind: "stale_active_run_evaluation",
+      originId: dismissed.runId,
+      originRunId: dismissed.runId,
+      originFingerprint: `stale_active_run:${dismissed.companyId}:${dismissed.runId}`,
+    });
+
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn() });
+    const runs = await Promise.all([snoozed, dismissed, plain].map(async (seeded) => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      if (!run) throw new Error(`Missing test run ${seeded.runId}`);
+      return run;
+    }));
+    const singles = await Promise.all(runs.map((run) => recovery.buildRunOutputSilence(run, now)));
+
+    expect(singles[0]).toMatchObject({ level: "snoozed", snoozedUntil: at(90), evaluationIssueId: null });
+    expect(singles[1]).toMatchObject({ snoozedUntil: null, evaluationIssueId, evaluationIssueAssigneeAgentId: dismissed.managerId });
+    expect(singles[2]).toMatchObject({ level: "critical", snoozedUntil: null, evaluationIssueId: null });
+    await expect(recovery.buildRunOutputSilenceForRuns(runs, now)).resolves.toEqual(singles);
+    await expect(recovery.buildRunOutputSilenceForRuns([runs[2]!, runs[0]!], now)).resolves.toEqual([singles[2], singles[0]]);
+    await expect(recovery.buildRunOutputSilenceForRuns([], now)).resolves.toEqual([]);
   });
 
   it("scopes candidates, readers, and writers to one company", async () => {

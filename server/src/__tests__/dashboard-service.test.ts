@@ -275,6 +275,29 @@ describeEmbeddedPostgres("dashboard service", () => {
     expect(bucket?.failedByErrorCode.process_lost).toBeUndefined();
   });
 
+  it("recovers an in-window failure whose retry chain starts before the 14-day window", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const day = utcDay(-2);
+    await db.insert(companies).values({ id: companyId, name: "Window dashboard", issuePrefix: "WDB" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Window agent", role: "engineer", adapterType: "codex_local",
+    });
+    const base = { companyId, agentId, invocationSource: "assignment" };
+    const outOfWindow = randomUUID();
+    const inWindowRetry = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { ...base, id: outOfWindow, status: "failed", errorCode: "process_lost", createdAt: utcDay(-20) },
+      { ...base, id: inWindowRetry, status: "failed", errorCode: "process_lost", retryOfRunId: outOfWindow, createdAt: day },
+      { ...base, id: randomUUID(), status: "succeeded", retryOfRunId: inWindowRetry, createdAt: day },
+    ]);
+    const summary = await dashboardService(db).summary(companyId);
+    expect(summary.runActivity.find((b) => b.date === utcDateKey(day))).toMatchObject({
+      succeeded: 1, recovered: 1, failed: 0, total: 2, failedByErrorCode: {},
+    });
+    expect(summary.runActivity.reduce((sum, b) => sum + b.total, 0)).toBe(2);
+  });
+
   it("does not treat a foreign company's successful retry as recovery", async () => {
     const companyId = randomUUID();
     const foreignCompanyId = randomUUID();

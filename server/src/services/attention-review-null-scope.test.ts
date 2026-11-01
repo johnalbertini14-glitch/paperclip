@@ -130,19 +130,19 @@ const support = await getEmbeddedPostgresTestSupport();
     const scoped = newerRunQueries();
     expect(scoped.length).toBeGreaterThan(0);
     for (const { text, params } of scoped) {
-      // Each id column is filtered, so the lookup stays answerable by the
-      // company_ctx_issue/company_ctx_task indexes instead of detoasting every
-      // company run since the oldest exhausted run.
-      expect(text).toMatch(/->>\s*'issueId'\s+in\s*\(/i);
-      expect(text).toMatch(/->>\s*'taskId'\s+in\s*\(/i);
-      expect(text).toMatch(/group by/i);
-      expect(text).toMatch(/max\(/i);
-      expect(text).toMatch(/case when/i);
+      // G8b: one bounded lateral lookup per (agent, failed key) pair. Each id
+      // column is an equality on the pair key, so the company_ctx_issue /
+      // company_ctx_task indexes answer it instead of detoasting every company
+      // run since the oldest exhausted run.
+      expect(text).toMatch(/from \(values /i);
+      expect(text).toMatch(/->>\s*'issueId'\)\s*=\s*p\.k/i);
+      expect(text).toMatch(/->>\s*'taskId'\)\s*=\s*p\.k/i);
+      expect(text).toMatch(/greatest\(/i);
       // Task IDs only win when issueId is absent, including when both are set.
-      expect(text).toMatch(/->>\s*'issueId'\s+is null/i);
+      expect(text).toMatch(/->>\s*'issueId'\)\s+is null/i);
       // The agent/time filters stay in place.
-      expect(text).toMatch(/"agent_id" in \(/i);
-      expect(text).toMatch(/"created_at" >/i);
+      expect(text).toMatch(/h\.agent_id = p\.agent_id/i);
+      expect(text).toMatch(/h\.created_at >/i);
       // The scoped ids are bound parameters, and they are exactly the failed
       // runs' resolved keys.
       const bound = params.filter((value): value is string => typeof value === "string");
@@ -169,12 +169,15 @@ const support = await getEmbeddedPostgresTestSupport();
     await attentionService(db as never).list(companyId, {includeDismissed:true, all:true, allowUnscopedAll:true});
     const query = newerRunQueries()[0]!;
     const rows = await (db as any).$client.unsafe(query.text, query.params);
-    console.log("REVIEW_QUERY", query.text);
-    console.log("REVIEW_ROWS", JSON.stringify(rows));
-    const unrelated = rows.filter((r: any) => { const key = r["?column?"]; return key; });
-    // Existing fixture has only one newer run for this agent: issue B.
-    // No newer run matches failed issue A or the newly added null key.
-    expect(rows).toHaveLength(0);
+    // One row per (agent, failed key) pair: issue A and the new null key.
+    // Neither pair may pick up the agent's unrelated issue B run, and the
+    // other agent's issue A run is outside this agent's pair.
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r: any) => r.runKey).sort()).toEqual([failedIssueIds[0], null].sort());
+    for (const row of rows) {
+      expect(row.agentId).toBe(agentId);
+      expect(row.createdAt).toBeNull();
+    }
   }, 30_000);
 
   it("groups a same-agent newer retry and suppresses only its failed key", async () => {
@@ -191,7 +194,11 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(failedRunItems).toHaveLength(1); // The separate unresolved failed key remains.
     const query = newerRunQueries()[0]!;
     const rows = await (db as any).$client.unsafe(query.text, query.params);
-    expect(rows).toHaveLength(1); // Two retries transferred as one grouped key.
-    expect(new Date(rows[0].max).toISOString()).toBe("2026-01-07T00:00:00.000Z");
+    // Two retries collapse into the issue A pair's newest run; the null-key
+    // pair still has no newer run.
+    const keyed = rows.filter((r: any) => r.runKey === failedIssueIds[0]);
+    expect(keyed).toHaveLength(1);
+    expect(new Date(keyed[0].createdAt).toISOString()).toBe("2026-01-07T00:00:00.000Z");
+    expect(rows.filter((r: any) => r.runKey === null).every((r: any) => r.createdAt === null)).toBe(true);
   }, 30_000);
 });

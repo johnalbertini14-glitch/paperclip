@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
+import { activityLog, agents, companies, companyMemberships, createDb, heartbeatRuns, issueLabels, issues, labels, principalPermissionGrants } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -124,6 +124,39 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
     expect((await request(app).get(`${base}/count?attention=blocked&assigneeAny=user:me`).set("x-test-user-id", userId).expect(200)).body.count).toBe(1);
     await request(app).get(`${base}?assigneeAny=agent:invalid`).expect(400);
     await request(app).get(`${base}/count?attention=blocked&assigneeAny=user:invalid`).expect(400);
+  });
+
+  it("applies Inbox set filters before paging and counts the selected touched set", async () => {
+    const companyId = randomUUID();
+    const labelId = randomUUID();
+    const target = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Inbox set filters", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await db.insert(labels).values({ id: labelId, companyId, name: "inbox-filter", color: "#000000" });
+    const others = Array.from({ length: 55 }, () => randomUUID());
+    await db.insert(issues).values([
+      ...others.map((id, i) => ({ id, companyId, title: `Other ${i}`, status: "todo" as const, updatedAt: new Date("2026-10-28T12:00:00.000Z") })),
+      { id: target, companyId, title: "Off-page labeled", status: "todo" as const, updatedAt: new Date("2026-10-27T12:00:00.000Z") },
+    ]);
+    await db.insert(issueLabels).values({ companyId, issueId: target, labelId });
+    await db.insert(activityLog).values([target, ...others.slice(0, 3)].map((entityId) => ({
+      companyId, actorType: "user", actorId: "cloud-user-1", action: "issue.updated", entityType: "issue", entityId,
+    })));
+    const app = createApp(companyId);
+    const base = `/api/companies/${companyId}/issues`;
+    const list = `${base}?view=compact&status=todo&limit=50&sortField=updated&sortDir=desc`;
+    expect((await request(app).get(list).expect(200)).body).toHaveLength(50);
+    expect((await request(app).get(`${list}&labelIds=${labelId}`).expect(200)).body.map((row: { id: string }) => row.id)).toEqual([target]);
+    expect((await request(app).get(`${list}&liveOnly=true`).expect(200)).body).toEqual([]);
+    expect((await request(app).get(`${base}/count?touchedByUserId=me&status=todo`).expect(200)).body.count).toBe(4);
+    expect((await request(app).get(`${base}/count?touchedByUserId=me&inboxArchivedByUserId=me&labelIds=${labelId}`).expect(200)).body.count).toBe(1);
+    expect((await request(app).get(`${base}/count?touchedByUserId=me&q=Off-page`).expect(200)).body.count).toBe(1);
+    expect((await request(app).get(`${base}/count?attention=blocked&labelIds=${labelId}`).expect(200)).body.count).toBe(0);
+    await request(app).get(`${list}&labelIds=not-a-uuid`).expect(400);
+    await request(app).get(`${base}/count?projectIds=not-a-uuid`).expect(400);
+    await request(app).get(`${base}/count?externalObjectStatuses=bogus`).expect(400);
+    await request(app).get(`${base}/count?liveOnly=maybe`).expect(400);
+    await request(app).get(`${base}/count?attention=other`).expect(400);
   });
 
   it("filters typed creators before paging and shares the blocked count predicate", async () => {

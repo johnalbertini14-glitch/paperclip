@@ -229,6 +229,71 @@ describeEmbeddedPostgres("heartbeat list", () => {
     });
   });
 
+  it.each([false, true])("reads every context key and tolerates non-object snapshots in list rows (summary=%s)", async (summary) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const fullContext = {
+      issueId: randomUUID(),
+      taskId: "task-1",
+      taskKey: "REVA-1",
+      commentId: randomUUID(),
+      wakeCommentId: randomUUID(),
+      wakeReason: "issue_commented",
+      wakeSource: "comment",
+      wakeTriggerDetail: "mention",
+    };
+    const snapshots: Array<[string, unknown]> = [
+      ["full", { ...fullContext, transcript: "y".repeat(50_000) }],
+      ["null", null],
+      ["array", ["issueId"]],
+      ["scalar", 3],
+      ["empty", {}],
+    ];
+    const runIds = new Map<string, string>();
+    for (const [index, [label, snapshot]] of snapshots.entries()) {
+      const runId = randomUUID();
+      runIds.set(label, runId);
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        contextSnapshot: snapshot as Record<string, unknown> | null,
+        createdAt: new Date(Date.UTC(2026, 3, 18, 12, index)),
+      });
+    }
+
+    const runs = await heartbeatService(db).list(companyId, agentId, 10, { summary });
+    const byId = new Map(runs.map((run) => [run.id, run]));
+
+    expect(runs).toHaveLength(snapshots.length);
+    expect(byId.get(runIds.get("full")!)?.contextSnapshot).toEqual(fullContext);
+    for (const label of ["null", "array", "scalar", "empty"]) {
+      expect(byId.get(runIds.get(label)!)?.contextSnapshot ?? null).toBeNull();
+    }
+  });
+
   it("bounds oversized legacy result json payloads on getRun", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

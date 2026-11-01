@@ -130,18 +130,47 @@ const heartbeatRunSummaryListColumns = {
   resultJson: sql<Record<string, unknown> | null>`NULL`.as("resultJson"),
 } as const;
 
+// Each `context_snapshot ->> key` detoasts the whole snapshot again (~90 KB
+// compressed per recent run), so eight keys meant eight detoasts per row.
+// Detoast once in a lateral (OFFSET 0 keeps it a single evaluation) and read
+// every key from that. Non-object snapshots yield NULLs, like `->>` did.
+const heartbeatRunListContextLateral = sql`(
+  select ctx.* from (
+    select ${heartbeatRuns.contextSnapshot} || '{}'::jsonb as snapshot offset 0
+  ) as detoasted,
+  jsonb_to_record(
+    case when jsonb_typeof(detoasted.snapshot) = 'object' then detoasted.snapshot end
+  ) as ctx(
+    "issueId" text, "taskId" text, "taskKey" text, "commentId" text, "wakeCommentId" text, "wakeReason" text, "wakeSource" text, "wakeTriggerDetail" text
+  )
+) as "heartbeat_run_list_context"`;
+
 const heartbeatRunListContextColumns = {
   contextIssueId: sql<string | null>`coalesce(
     ${heartbeatRuns.issueId}::text,
-    ${heartbeatRuns.contextSnapshot} ->> 'issueId'
+    "heartbeat_run_list_context"."issueId"
   )`.as("contextIssueId"),
-  contextTaskId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`.as("contextTaskId"),
-  contextTaskKey: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskKey'`.as("contextTaskKey"),
-  contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`.as("contextCommentId"),
-  contextWakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`.as("contextWakeCommentId"),
-  contextWakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`.as("contextWakeReason"),
-  contextWakeSource: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeSource'`.as("contextWakeSource"),
-  contextWakeTriggerDetail: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeTriggerDetail'`.as("contextWakeTriggerDetail"),
+  contextTaskId: sql<string | null>`"heartbeat_run_list_context"."taskId"`.as(
+    "contextTaskId",
+  ),
+  contextTaskKey: sql<string | null>`"heartbeat_run_list_context"."taskKey"`.as(
+    "contextTaskKey",
+  ),
+  contextCommentId: sql<string | null>`"heartbeat_run_list_context"."commentId"`.as(
+    "contextCommentId",
+  ),
+  contextWakeCommentId: sql<string | null>`"heartbeat_run_list_context"."wakeCommentId"`.as(
+    "contextWakeCommentId",
+  ),
+  contextWakeReason: sql<string | null>`"heartbeat_run_list_context"."wakeReason"`.as(
+    "contextWakeReason",
+  ),
+  contextWakeSource: sql<string | null>`"heartbeat_run_list_context"."wakeSource"`.as(
+    "contextWakeSource",
+  ),
+  contextWakeTriggerDetail: sql<string | null>`"heartbeat_run_list_context"."wakeTriggerDetail"`.as(
+    "contextWakeTriggerDetail",
+  ),
 } as const;
 
 const heartbeatRunListResultColumns = {
@@ -1151,8 +1180,9 @@ export function createHeartbeatRunState(db: Db) {
     agentId: string,
     adapterType: string,
     taskKey: string,
+    queryDb: Db = db,
   ) {
-    return db
+    return queryDb
       .select()
       .from(agentTaskSessions)
       .where(
@@ -1426,6 +1456,7 @@ export function createHeartbeatRunState(db: Db) {
     explicitResumeSession: Awaited<
       ReturnType<typeof resolveExplicitResumeSessionOverride>
     > | null;
+    queryDb?: Db;
   }) {
     if (
       await hasResolvableSessionWorkspaceCwd(
@@ -1442,6 +1473,7 @@ export function createHeartbeatRunState(db: Db) {
       input.agent.id,
       input.agent.adapterType,
       input.taskKey,
+      input.queryDb,
     );
     const taskSessionParams = normalizeResumeParamsForAdapter(
       input.agent.adapterType,
@@ -1693,6 +1725,7 @@ export function createHeartbeatRunState(db: Db) {
                   },
           )
           .from(heartbeatRuns)
+          .leftJoinLateral(heartbeatRunListContextLateral, sql`true`)
           .where(
             agentId
               ? and(

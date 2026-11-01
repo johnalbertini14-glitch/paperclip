@@ -3,6 +3,7 @@ import { createPostgresWatchdogAdapter } from "./adapters/postgres.js";
 import { createProcessAdapter } from "./adapters/process.js";
 import {
   createBuildRunOutputSilence,
+  createBuildRunOutputSilenceForRuns,
   createFoldSourceResolvedRun,
   createRecordWatchdogDecision,
   createScanSilentActiveRuns,
@@ -30,6 +31,11 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
 
   return {
     buildRunOutputSilence: createBuildRunOutputSilence({
+      reader: postgresAdapter,
+      suspicionThresholdMs: config.suspicionThresholdMs,
+      criticalThresholdMs: config.criticalThresholdMs,
+    }),
+    buildRunOutputSilenceForRuns: createBuildRunOutputSilenceForRuns({
       reader: postgresAdapter,
       suspicionThresholdMs: config.suspicionThresholdMs,
       criticalThresholdMs: config.criticalThresholdMs,

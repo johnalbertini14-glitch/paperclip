@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, sharedSideDb, type Db } from "@paperclipai/db";
 
 // A boot UUID has meaning across containers; a numeric PID does not.
 export const legacyControllerBootId = randomUUID();
@@ -68,6 +68,9 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
   if (run.runtimeMode === "native" || !run.controllerBootId) {
     return { stop() {}, async assertOwned(_stage?: "dispatching") {} };
   }
+  // Renew outside the normal pool: a saturated pool must not starve the renew
+  // UPDATE and abort every running run in the same second.
+  const renewDb = sharedSideDb(db, "paperclip-controller-lease") ?? db;
   let stopped = false;
   let pending = false;
   const lost = () => { if (!stopped) controller.abort(new Error("Legacy controller lease lost")); };
@@ -85,7 +88,7 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
     });
     let renewed: boolean;
     try {
-      renewed = await Promise.race([renewLegacyControllerLease(db, run, stage), aborted]);
+      renewed = await Promise.race([renewLegacyControllerLease(renewDb, run, stage), aborted]);
     } finally {
       controller.signal.removeEventListener("abort", onAbort);
     }

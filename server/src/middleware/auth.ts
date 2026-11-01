@@ -221,12 +221,108 @@ interface ActorMiddlewareOptions {
   resolveSession?: (req: Request) => Promise<BetterAuthSessionResult | null>;
 }
 
+type SessionBoardActor = Express.Request["actor"];
+
+// A page load fires several reads with the same session cookie at once, and each
+// one resolved the session and the user's memberships separately (four pool
+// checkouts per request). Reads share one resolution per cookie for a short
+// window; mutations always resolve fresh, so a revoked session or a removed
+// membership can only keep reading for at most this long.
+const SESSION_ACTOR_READ_TTL_MS = 2_000;
+const SESSION_ACTOR_READ_MEMO_MAX = 500;
+
+function sessionActorReadMemoKey(req: Request): string | null {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  const cookie = req.header("cookie");
+  if (!cookie) return null;
+  return createHash("sha256")
+    .update(req.header("host") ?? "")
+    .update("\0")
+    .update(req.header("x-forwarded-proto") ?? "")
+    .update("\0")
+    .update(cookie)
+    .digest("hex");
+}
+
+function copySessionActor(actor: SessionBoardActor): SessionBoardActor {
+  return {
+    ...actor,
+    companyIds: [...(actor.companyIds ?? [])],
+    memberships: (actor.memberships ?? []).map((row) => ({ ...row })),
+  };
+}
+
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
+  const sessionActorReads = new Map<string, { expiresAt: number; actor: Promise<SessionBoardActor | null> }>();
+
+  const resolveSessionActor = async (req: Request): Promise<SessionBoardActor | null> => {
+    let session: BetterAuthSessionResult | null = null;
+    try {
+      session = await opts.resolveSession!(req);
+    } catch (err) {
+      logger.warn(
+        { err, method: req.method, url: req.originalUrl },
+        "Failed to resolve auth session from request headers",
+      );
+    }
+    if (!session?.user?.id || !session.session?.id) return null;
+    const userId = session.user.id;
+    const [roleRow, memberships] = await Promise.all([
+      db
+        .select({ id: instanceUserRoles.id })
+        .from(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
+        .then((rows) => rows[0] ?? null),
+      loadActiveUserCompanyMemberships(db, userId),
+    ]);
+    return {
+      type: "board",
+      userId,
+      sessionId: session.session.id,
+      userName: session.user.name ?? null,
+      userEmail: session.user.email ?? null,
+      companyIds: memberships.map((row) => row.companyId),
+      memberships,
+      isInstanceAdmin: Boolean(roleRow),
+      source: "session",
+    };
+  };
+
+  const resolveSessionActorForRequest = async (req: Request): Promise<SessionBoardActor | null> => {
+    const key = sessionActorReadMemoKey(req);
+    if (!key) return resolveSessionActor(req);
+    const now = Date.now();
+    let entry = sessionActorReads.get(key);
+    if (!entry || entry.expiresAt <= now) {
+      if (sessionActorReads.size >= SESSION_ACTOR_READ_MEMO_MAX) {
+        for (const [k, v] of sessionActorReads) if (v.expiresAt <= now) sessionActorReads.delete(k);
+        if (sessionActorReads.size >= SESSION_ACTOR_READ_MEMO_MAX) sessionActorReads.clear();
+      }
+      const created = {
+        expiresAt: now + SESSION_ACTOR_READ_TTL_MS,
+        actor: resolveSessionActor(req),
+      };
+      sessionActorReads.set(key, created);
+      // Only a resolved board actor is reused; an anonymous result or a failure is not.
+      created.actor.then(
+        (actor) => {
+          if (!actor && sessionActorReads.get(key) === created) sessionActorReads.delete(key);
+        },
+        () => {
+          if (sessionActorReads.get(key) === created) sessionActorReads.delete(key);
+        },
+      );
+      entry = created;
+    }
+    const actor = await entry.actor;
+    return actor ? copySessionActor(actor) : null;
+  };
+
   const authenticate: RequestHandler = async (req, _res, next) => {
     req.actor =
       opts.deploymentMode === "local_trusted"
@@ -277,37 +373,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           return;
         }
 
-        let session: BetterAuthSessionResult | null = null;
-        try {
-          session = await opts.resolveSession(req);
-        } catch (err) {
-          logger.warn(
-            { err, method: req.method, url: req.originalUrl },
-            "Failed to resolve auth session from request headers",
-          );
-        }
-        if (session?.user?.id && session.session?.id) {
-          const userId = session.user.id;
-          const [roleRow, memberships] = await Promise.all([
-            db
-              .select({ id: instanceUserRoles.id })
-              .from(instanceUserRoles)
-              .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-              .then((rows) => rows[0] ?? null),
-            loadActiveUserCompanyMemberships(db, userId),
-          ]);
-          req.actor = {
-            type: "board",
-            userId,
-            sessionId: session.session.id,
-            userName: session.user.name ?? null,
-            userEmail: session.user.email ?? null,
-            companyIds: memberships.map((row) => row.companyId),
-            memberships,
-            isInstanceAdmin: Boolean(roleRow),
-            runId: runIdHeader ?? undefined,
-            source: "session",
-          };
+        const sessionActor = await resolveSessionActorForRequest(req);
+        if (sessionActor) {
+          req.actor = { ...sessionActor, runId: runIdHeader ?? undefined };
           next();
           return;
         }

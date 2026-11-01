@@ -481,6 +481,8 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
   }
 }
 
+const AGENT_LIST_SUMMARY_OMITTED_CONFIG_KEYS = ["promptTemplate", "bootstrapPromptTemplate"] as const;
+
 export function agentRoutes(
   db: Db,
   options: {
@@ -2863,6 +2865,18 @@ export function agentRoutes(
     };
   }
 
+  // The Board polls the company agent list on every tab and only needs names,
+  // status and adapter settings there. Inline prompt bodies are most of the
+  // payload (234 KB of 325 KB for 19 agents) and are read from GET /agents/:id.
+  function omitAgentListInstructionBodies<T extends { adapterConfig?: unknown }>(agent: T): T {
+    if (!agent.adapterConfig || typeof agent.adapterConfig !== "object") return agent;
+    const config = agent.adapterConfig as Record<string, unknown>;
+    if (!AGENT_LIST_SUMMARY_OMITTED_CONFIG_KEYS.some((key) => key in config)) return agent;
+    const summaryConfig = { ...config };
+    for (const key of AGENT_LIST_SUMMARY_OMITTED_CONFIG_KEYS) delete summaryConfig[key];
+    return { ...agent, adapterConfig: summaryConfig };
+  }
+
   function redactAgentConfiguration(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
     return {
@@ -3744,17 +3758,23 @@ export function agentRoutes(
   router.get("/companies/:companyId/agents", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const unsupportedQueryParams = Object.keys(req.query).sort();
+    const unsupportedQueryParams = Object.keys(req.query).filter((key) => key !== "view").sort();
     if (unsupportedQueryParams.length > 0) {
       res.status(400).json({
         error: `Unsupported query parameter${unsupportedQueryParams.length === 1 ? "" : "s"}: ${unsupportedQueryParams.join(", ")}`,
       });
       return;
     }
+    const view = req.query.view;
+    if (view !== undefined && view !== "summary") {
+      res.status(400).json({ error: "Unsupported view: expected 'summary'" });
+      return;
+    }
     const result = await filterAgentsForActor(req, await svc.list(companyId));
     const canReadConfigs = await actorCanReadConfigurationsForCompany(req, companyId);
     if (canReadConfigs) {
-      res.json(result.map((agent) => redactAgentRowForResponse(agent)));
+      const rows = result.map((agent) => redactAgentRowForResponse(agent));
+      res.json(view === "summary" ? rows.map((agent) => omitAgentListInstructionBodies(agent)) : rows);
       return;
     }
     res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
@@ -6751,12 +6771,13 @@ export function agentRoutes(
     }
 
     const projections = await executionProjectionsForRuns(db, companyId, rows.map(run => run.id));
-    res.json(await runRedactions.redactForRuns(companyId, await Promise.all(rows.map(async (run) => !(await actorCanReadRun(req, run)) ? redactHeartbeatRunListRow(run) : ({
+    const outputSilences = await heartbeat.buildRunOutputSilenceForRuns(rows);
+    res.json(await runRedactions.redactForRuns(companyId, await Promise.all(rows.map(async (run, index) => !(await actorCanReadRun(req, run)) ? redactHeartbeatRunListRow(run) : ({
       ...heartbeat.decorateActiveRunStatus(run),
       agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
       avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
       execution: projections.get(run.id) ?? null,
-      outputSilence: await heartbeat.buildRunOutputSilence(run),
+      outputSilence: outputSilences[index],
     }))), req.actor.type === "board" ? getActorInfo(req).actorId : null));
   });
 
@@ -7378,13 +7399,16 @@ export function agentRoutes(
       .orderBy(desc(heartbeatRuns.createdAt));
 
     const projections = await executionProjectionsForRuns(db, issue.companyId, liveRuns.map(run => run.id));
-    res.json(await Promise.all(liveRuns.map(async (run) => ({
+    const outputSilences = await heartbeat.buildRunOutputSilenceForRuns(
+      liveRuns.map((run) => ({ ...run, companyId: issue.companyId })),
+    );
+    res.json(liveRuns.map((run, index) => ({
       ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
       agentAppearance: resolveAgentAppearance(run.agentAppearance, run.agentId),
       avatarUrl: agentAvatarUrl(resolveAgentAppearance(run.agentAppearance, run.agentId), 512),
       execution: projections.get(run.id) ?? null,
-      outputSilence: await heartbeat.buildRunOutputSilence({ ...run, companyId: issue.companyId }),
-    }))));
+      outputSilence: outputSilences[index],
+    })));
   });
 
   router.get("/issues/:issueId/execution", async (req, res) => {

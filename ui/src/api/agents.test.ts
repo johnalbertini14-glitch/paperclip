@@ -41,3 +41,11 @@ it("retries lifecycle work through the company-scoped agent route", async () => 
   await expect(agentsApi.retryLifecycle("agent-1", "company-1")).resolves.toEqual(result);
   expect(post).toHaveBeenCalledWith("/agents/agent-1/lifecycle/retry?companyId=company-1", {});
 });
+
+describe("agentsApi.list", () => {
+  it("requests the summary view that omits inline prompt bodies", async () => {
+    const get = vi.spyOn(api, "get").mockResolvedValue([]);
+    await agentsApi.list("company-1");
+    expect(get).toHaveBeenCalledWith("/companies/company-1/agents?view=summary");
+  });
+});

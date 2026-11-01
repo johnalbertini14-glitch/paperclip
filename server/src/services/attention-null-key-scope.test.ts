@@ -135,25 +135,25 @@ const support = await getEmbeddedPostgresTestSupport();
     const scoped = newerRunQueries();
     expect(scoped.length).toBeGreaterThan(0);
     for (const { text } of scoped) {
-      // The indexable branches stay, so the company/context/created_at indexes
-      // can still answer the lookup.
-      expect(text).toMatch(/->>\s*'issueId'\s+in\s*\(/i);
-      expect(text).toMatch(/->>\s*'taskId'\s+in\s*\(/i);
-      expect(text).toMatch(/"agent_id" in \(/i);
-      expect(text).toMatch(/"created_at" >/i);
-      // The null branch may only admit a row whose own projected ids resolve to
-      // the null key: issueId empty, or issueId absent with taskId absent or
-      // empty. A bare "issueId is null or ..." sibling disjunct admits every
-      // issueId-only and taskId-only run in the company, which is the defect
-      // this branch previously had.
-      expect(text).toMatch(/->>\s*'issueId'\s*=\s*''\s+or\s+\(\s*.*->>\s*'issueId'\s+is\s+null\s+and\s+\(.*->>\s*'taskId'\s+is\s+null\s+or\s+.*->>\s*'taskId'\s*=\s*''\s*\)\s*\)/i);
-      // readRunIssueId falls back to taskId only when issueId is absent, so the
-      // issueId-null test is only ever reachable together with an empty taskId.
-      expect(text).not.toMatch(/->>\s*'issueId'\s+is\s+null\s+or/i);
-      // The taskId-null disjunct itself is required (it is what makes an
-      // issueId-less, taskId-less row resolve to null), so it is pinned as
-      // nested under the issueId guard rather than banned outright. Row
-      // exclusion is proven behaviourally in the next test.
+      // G8b: one bounded lateral lookup per (agent, key) pair, each an
+      // equality on a projected id so the company/context/created_at indexes
+      // answer it, instead of one `in (...)` scan over the date window.
+      expect(text).toMatch(/from \(values /i);
+      expect(text).toMatch(/->>\s*'issueId'\)\s*=\s*p\.k/i);
+      expect(text).toMatch(/->>\s*'taskId'\)\s*=\s*p\.k/i);
+      expect(text).toMatch(/h\.agent_id = p\.agent_id/i);
+      expect(text).toMatch(/h\.created_at >/i);
+      expect(text.match(/limit 1\) [a-d] on true/gi)).toHaveLength(4);
+      // The null branches may only admit a row whose own projected ids resolve
+      // to the null key: issueId empty, or issueId absent with taskId absent or
+      // empty. A bare "issueId is null or ..." disjunct admits every
+      // issueId-only and taskId-only run in the company.
+      expect(text).toMatch(/p\.k is null and \(h\.context_snapshot ->> 'issueId'\) = ''/i);
+      expect(text).toMatch(/p\.k is null and \(h\.context_snapshot ->> 'issueId'\) is null\s+and coalesce\(h\.context_snapshot ->> 'taskId', ''\) = ''/i);
+      // readRunIssueId falls back to taskId only when issueId is absent, so
+      // the taskId branch must also require a null issueId.
+      expect(text).toMatch(/->>\s*'taskId'\)\s*=\s*p\.k[\s\S]*h2\.context_snapshot ->> 'issueId'\) is null/i);
+      expect(text).not.toMatch(/->>\s*'issueId'\)?\s+is\s+null\s+or/i);
     }
   }, 30_000);
 
@@ -165,11 +165,15 @@ const support = await getEmbeddedPostgresTestSupport();
     const rows = await (db as unknown as { $client: { unsafe: (text: string, params: unknown[]) => Promise<Record<string, unknown>[]> } })
       .$client.unsafe(query.text, query.params);
 
-    // Both id projections share an unnamed output column, so postgres.js
-    // collapses them; a row admitted by the null branch must project null there.
-    for (const row of rows) expect(row["?column?"]).toBeNull();
-    expect(rows).toHaveLength(1);
-    expect(new Date(rows[0]!.created_at as string).getTime()).toBe(nullKeyRunCreatedAt.getTime());
+    // One row per (agent, failed key) pair. The null-key pair sees only the
+    // newest legitimate null-key run; the issue A pair sees none of the
+    // unrelated newer runs, including the one whose taskId matches issue A.
+    expect(rows).toHaveLength(2);
+    const nullKey = rows.find((row) => row.runKey === null)!;
+    const keyed = rows.find((row) => row.runKey === issueAId)!;
+    expect(nullKey.agentId).toBe(agentId);
+    expect(new Date(nullKey.createdAt as string).getTime()).toBe(nullKeyRunCreatedAt.getTime());
+    expect(keyed.createdAt).toBeNull();
   }, 30_000);
 
   it("still suppresses the null-key failed run while keeping the keyed failed run in the feed", async () => {

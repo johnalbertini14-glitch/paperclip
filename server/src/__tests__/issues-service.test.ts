@@ -24,7 +24,9 @@ import {
   issueRelations,
   issueThreadInteractions,
   issueWorkProducts,
+  issueLabels,
   issues,
+  labels,
   projectWorkspaces,
   projectAccessMembers,
   projects,
@@ -2166,6 +2168,139 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
 
     await expect(svc.countUnreadTouchedByUser(companyId, userId, "todo")).resolves.toBe(1);
     await expect(svc.countUnreadTouchedByUser(companyId, userId, ["todo", "in_progress"])).resolves.toBe(1);
+  });
+
+  it("counts unread only when another author commented after my latest touch", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user";
+    const otherUserId = "other-user";
+    const ids = { otherNewer: randomUUID(), readAfter: randomUUID(), myCommentAfter: randomUUID(), untouched: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values([
+      { id: ids.otherNewer, companyId, title: "Other author newer", status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.readAfter, companyId, title: "Read after comment", status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.myCommentAfter, companyId, title: "My comment after", status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.untouched, companyId, title: "Not mine", status: "todo", priority: "medium", createdByUserId: otherUserId, createdAt: t(0) },
+    ]);
+    await db.insert(issueComments).values([
+      { companyId, issueId: ids.otherNewer, authorUserId: otherUserId, body: "older", createdAt: t(1) },
+      { companyId, issueId: ids.otherNewer, authorUserId: userId, body: "mine", createdAt: t(2) },
+      { companyId, issueId: ids.otherNewer, authorUserId: otherUserId, body: "newer", createdAt: t(3) },
+      { companyId, issueId: ids.readAfter, authorUserId: otherUserId, body: "seen", createdAt: t(1) },
+      { companyId, issueId: ids.myCommentAfter, authorUserId: otherUserId, body: "answered", createdAt: t(1) },
+      { companyId, issueId: ids.myCommentAfter, authorUserId: userId, body: "my answer", createdAt: t(2) },
+      { companyId, issueId: ids.untouched, authorUserId: otherUserId, body: "not touched by me", createdAt: t(1) },
+    ]);
+    await svc.markRead(companyId, ids.readAfter, userId, t(2));
+
+    await expect(svc.countUnreadTouchedByUser(companyId, userId, "todo")).resolves.toBe(1);
+    const unread = await svc.list(companyId, { status: "todo", touchedByUserId: userId, unreadForUserId: userId });
+    expect(unread.map((issue: { id: string }) => issue.id)).toEqual([ids.otherNewer]);
+  });
+
+  it("orders touched lists by the latest non-inbox activity and counts only participation actions", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const userId = "board-user";
+    const otherUserId = "other-user";
+    const ids = { a: randomUUID(), b: randomUUID(), c: randomUUID(), d: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+
+    await db.insert(companies).values([
+      { id: companyId, name: "Paperclip", issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+      { id: otherCompanyId, name: "Other", issuePrefix: `O${otherCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+    ]);
+    await db.insert(issues).values(
+      Object.entries(ids).map(([key, id]) => ({
+        id, companyId, title: `Touched order ${key}`, status: "todo", priority: "medium",
+        createdByUserId: otherUserId, createdAt: t(0), updatedAt: t(0),
+      })),
+    );
+    const log = (input: { companyId?: string; actorId: string; action: string; entityId: string; at: number }) => ({
+      companyId: input.companyId ?? companyId, actorType: "user", actorId: input.actorId, action: input.action,
+      entityType: "issue", entityId: input.entityId, createdAt: t(input.at),
+    });
+    await db.insert(activityLog).values([
+      // a: touched at 10; my later read mark does not move it.
+      log({ actorId: userId, action: "issue.updated", entityId: ids.a, at: 10 }),
+      log({ actorId: userId, action: "issue.read_marked", entityId: ids.a, at: 70 }),
+      // b: only an inbox-local action of mine, so not touched.
+      log({ actorId: userId, action: "issue.read_marked", entityId: ids.b, at: 50 }),
+      // c: touched at 5, another user's update at 30 sorts it first; other-company rows are ignored.
+      log({ actorId: userId, action: "issue.assigned", entityId: ids.c, at: 5 }),
+      log({ actorId: otherUserId, action: "issue.updated", entityId: ids.c, at: 30 }),
+      log({ companyId: otherCompanyId, actorId: userId, action: "issue.updated", entityId: ids.d, at: 90 }),
+      // d: only another user's activity.
+      log({ actorId: otherUserId, action: "issue.updated", entityId: ids.d, at: 40 }),
+    ]);
+
+    const listIds = async (filters: Parameters<typeof svc.list>[1]) =>
+      (await svc.list(companyId, filters)).map((issue: { id: string }) => issue.id);
+    await expect(listIds({ touchedByUserId: userId })).resolves.toEqual([ids.c, ids.a]);
+    await expect(listIds({ touchedByUserId: userId, inboxArchivedByUserId: userId, limit: 1 })).resolves.toEqual([ids.c]);
+    await expect(listIds({ touchedByUserId: userId, sortField: "updated", sortDir: "asc" })).resolves.toEqual([ids.a, ids.c]);
+    const searched = await listIds({ touchedByUserId: userId, q: "Touched order" });
+    expect([...searched].sort()).toEqual([ids.a, ids.c].sort());
+  });
+
+  it("applies the Inbox set filters in list, blocked list and count", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user";
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const labelId = randomUUID();
+    const ids = { labeled: randomUUID(), projected: randomUUID(), live: randomUUID(), plain: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "FilterAgent", role: "engineer", status: "active",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Filter project", status: "in_progress" });
+    await db.insert(labels).values({ id: labelId, companyId, name: "filter-label", color: "#000000" });
+    await db.insert(issues).values([
+      { id: ids.labeled, companyId, title: "Needle labeled", status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.projected, companyId, projectId, title: "Projected", status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.live, companyId, title: "Needle live", status: "in_progress", priority: "medium", createdByUserId: userId, createdAt: t(0) },
+      { id: ids.plain, companyId, title: "Plain", status: "todo", priority: "medium", createdByUserId: "other-user", createdAt: t(0) },
+    ]);
+    await db.insert(issueLabels).values({ companyId, issueId: ids.labeled, labelId });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", contextSnapshot: { issueId: ids.live } });
+    await db.insert(activityLog).values([ids.labeled, ids.projected, ids.live].map((entityId) => ({
+      companyId, actorType: "user", actorId: userId, action: "issue.updated", entityType: "issue", entityId, createdAt: t(5),
+    })));
+
+    const listIds = async (filters: Parameters<typeof svc.list>[1]) =>
+      (await svc.list(companyId, filters)).map((issue: { id: string }) => issue.id).sort();
+    const cases: Array<[Parameters<typeof svc.list>[1], string[]]> = [
+      [{ labelIds: [labelId] }, [ids.labeled]],
+      [{ projectIds: [projectId] }, [ids.projected]],
+      [{ liveOnly: true }, [ids.live]],
+      [{ externalObjectStatuses: ["none"] }, Object.values(ids)],
+      [{ externalObjectStatuses: ["failed"] }, []],
+      [{ touchedByUserId: userId }, [ids.labeled, ids.projected, ids.live]],
+      [{ touchedByUserId: userId, labelIds: [labelId] }, [ids.labeled]],
+      [{ touchedByUserId: userId, q: "Needle" }, [ids.labeled, ids.live]],
+    ];
+    for (const [filters, expected] of cases) {
+      await expect(listIds(filters)).resolves.toEqual([...expected].sort());
+      await expect(svc.count(companyId, filters)).resolves.toBe(expected.length);
+    }
+    await expect(svc.count(companyId, { attention: "blocked", projectIds: [projectId] })).resolves.toBe(0);
+    await expect(svc.list(companyId, { attention: "blocked", labelIds: [randomUUID()] })).resolves.toEqual([]);
   });
 
   it("accepts array-form status filters in list and count", async () => {

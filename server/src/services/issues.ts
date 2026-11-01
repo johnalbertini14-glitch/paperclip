@@ -1816,18 +1816,23 @@ export interface IssueFilters {
    */
   assigneeAgentId?: string | null;
   unassignedBoth?: boolean;
+  liveOnly?: boolean;
+  externalObjectStatuses?: string[];
   participantAgentId?: string;
   assigneeUserId?: string;
   touchedByUserId?: string;
   inboxArchivedByUserId?: string;
   unreadForUserId?: string;
   projectId?: string;
+  projectIds?: string[];
   workspaceId?: string;
+  workspaceIds?: string[];
   executionWorkspaceId?: string;
   parentId?: string;
   descendantOf?: string;
   createdFromIssueId?: string;
   labelId?: string;
+  labelIds?: string[];
   originKind?: string;
   originKindPrefix?: string;
   originId?: string;
@@ -2838,12 +2843,21 @@ const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
   "issue.work_product_updated",
 ] as const;
 
-function touchedByUserCondition(companyId: string, userId: string) {
-  return sql<boolean>`
-    (
-      ${issues.createdByUserId} = ${userId}
-      OR ${issues.assigneeUserId} = ${userId}
-      OR EXISTS (
+function userParticipationActivityActionList() {
+  return sql.join(
+    ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
+    sql`, `,
+  );
+}
+
+function touchedByUserCondition(
+  companyId: string,
+  userId: string,
+  activityRollup?: IssueActivityRollup,
+) {
+  const touchedByActivity = activityRollup
+    ? sql`COALESCE(${activityRollup.touched}, false)`
+    : sql`EXISTS (
         SELECT 1
         FROM ${activityLog}
         WHERE ${activityLog.entityType} = 'issue'
@@ -2851,13 +2865,13 @@ function touchedByUserCondition(companyId: string, userId: string) {
           AND ${activityLog.companyId} = ${companyId}
           AND ${activityLog.actorType} = 'user'
           AND ${activityLog.actorId} = ${userId}
-          AND ${activityLog.action} IN (${sql.join(
-            ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS.map(
-              (action) => sql`${action}`,
-            ),
-            sql`, `,
-          )})
-      )
+          AND ${activityLog.action} IN (${userParticipationActivityActionList()})
+      )`;
+  return sql<boolean>`
+    (
+      ${issues.createdByUserId} = ${userId}
+      OR ${issues.assigneeUserId} = ${userId}
+      OR ${touchedByActivity}
       OR EXISTS (
         SELECT 1
         FROM ${issueComments}
@@ -2964,9 +2978,51 @@ function issueLatestLogAtExpr(companyId: string) {
   `;
 }
 
-function issueCanonicalLastActivityAtExpr(companyId: string) {
+// One grouped pass over the company's issue activity, joined to the list as
+// issue_activity. Without an activity_log (company_id, entity_type, entity_id,
+// created_at) index, the per-row latest-log probe reads ~60 heap rows per
+// issue, and the touched EXISTS seq-scans activity_log anyway. Both read this
+// rollup instead, so a touched list scans activity_log once.
+type IssueActivityRollup = {
+  source: SQL;
+  on: SQL;
+  latestLogAt: SQL<Date | null>;
+  touched: SQL<boolean | null>;
+};
+
+function issueActivityRollup(companyId: string, userId: string): IssueActivityRollup {
+  return {
+    source: sql`(
+      SELECT
+        ${activityLog.entityId} AS entity_id,
+        MAX(${activityLog.createdAt}) FILTER (
+          WHERE ${activityLog.action} NOT IN (${sql.join(
+            ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
+            sql`, `,
+          )})
+        ) AS latest_log_at,
+        BOOL_OR(
+          ${activityLog.actorType} = 'user'
+          AND ${activityLog.actorId} = ${userId}
+          AND ${activityLog.action} IN (${userParticipationActivityActionList()})
+        ) AS touched
+      FROM ${activityLog}
+      WHERE ${activityLog.companyId} = ${companyId}
+        AND ${activityLog.entityType} = 'issue'
+      GROUP BY ${activityLog.entityId}
+    ) issue_activity`,
+    on: sql`issue_activity.entity_id = ${issues.id}::text`,
+    latestLogAt: sql<Date | null>`issue_activity.latest_log_at`,
+    touched: sql<boolean | null>`issue_activity.touched`,
+  };
+}
+
+function issueCanonicalLastActivityAtExpr(
+  companyId: string,
+  activityRollup?: IssueActivityRollup,
+) {
   const latestCommentAt = issueLatestCommentAtExpr(companyId);
-  const latestLogAt = issueLatestLogAtExpr(companyId);
+  const latestLogAt = activityRollup?.latestLogAt ?? issueLatestLogAtExpr(companyId);
   return sql<Date>`
     GREATEST(
       ${issues.updatedAt},
@@ -2980,10 +3036,12 @@ function unreadForUserCondition(companyId: string, userId: string) {
   const touchedCondition = touchedByUserCondition(companyId, userId);
   const myLastTouchAt = myLastTouchAtExpr(companyId, userId);
   return sql<boolean>`
-    (
-      ${touchedCondition}
-      AND EXISTS (
-        SELECT 1
+    CASE WHEN ${touchedCondition} THEN COALESCE((
+        -- Same as EXISTS(other-author comment newer than my last touch), but
+        -- probes each issue's newest comments by index instead of hashing
+        -- every company comment and evaluating my last touch per pair. CASE
+        -- keeps the probe behind the touched check.
+        SELECT ${issueComments.createdAt}
         FROM ${issueComments}
         WHERE ${issueComments.issueId} = ${issues.id}
           AND ${issueComments.companyId} = ${companyId}
@@ -2991,9 +3049,9 @@ function unreadForUserCondition(companyId: string, userId: string) {
             ${issueComments.authorUserId} IS NULL
             OR ${issueComments.authorUserId} <> ${userId}
           )
-          AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )
-    )
+        ORDER BY ${issueComments.createdAt} DESC
+        LIMIT 1
+      ) > ${myLastTouchAt}, false) ELSE false END
   `;
 }
 
@@ -3196,16 +3254,18 @@ function issueListOrderBy(
     searchOrder,
     sortField,
     sortDir,
+    activityRollup,
   }: {
     hasSearch: boolean;
     priorityOrder: SQL;
     searchOrder: SQL;
     sortField?: IssueFilters["sortField"];
     sortDir?: IssueFilters["sortDir"];
+    activityRollup?: IssueActivityRollup;
   },
 ) {
   if (sortField === "id") return [sortDir === "desc" ? desc(issues.id) : asc(issues.id)];
-  const canonicalLastActivityAt = issueCanonicalLastActivityAtExpr(companyId);
+  const canonicalLastActivityAt = issueCanonicalLastActivityAtExpr(companyId, activityRollup);
   if (sortField === "updated") {
     const activityOrder =
       sortDir === "asc"
@@ -6294,6 +6354,81 @@ function issueAssigneeAnyCondition(assignees: string[]): SQL {
   )!;
 }
 
+function issueHasLiveRunCondition(): SQL {
+  return sql`exists (
+    select 1 from ${heartbeatRuns} live_run
+    where live_run.company_id = ${issues.companyId}
+      and live_run.status in ('queued', 'running')
+      and coalesce(live_run.context_snapshot->>'issueId', live_run.context_snapshot->>'taskId') = ${issues.id}::text
+      and ${issues.status} not in ('done', 'cancelled')
+  )`;
+}
+
+// Match getIssueSummaries: only resolved linked objects count. A fresh object
+// whose refresh deadline has passed is visibly stale even before persistence.
+function issueExternalObjectStatusesCondition(statuses: string[]): SQL {
+  const matches = or(
+    statuses.includes("failed") ? sql`o.status_category in ('failed', 'blocked')` : undefined,
+    statuses.includes("waiting") ? sql`o.status_category = 'waiting'` : undefined,
+    statuses.includes("running") ? sql`o.status_category = 'running'` : undefined,
+    statuses.includes("auth_required") ? sql`o.liveness = 'auth_required'` : undefined,
+    statuses.includes("unreachable") ? sql`o.liveness = 'unreachable'` : undefined,
+    statuses.includes("stale") ? sql`(o.liveness = 'stale' or
+      (o.liveness = 'fresh' and o.next_refresh_at <= now()))` : undefined,
+  );
+  const hasObject = sql`exists (
+    select 1 from external_object_mentions m
+    join external_objects o on o.id = m.object_id and o.company_id = m.company_id
+    where m.company_id = ${issues.companyId} and m.source_issue_id = ${issues.id}
+  )`;
+  return or(
+    matches ? sql`exists (
+      select 1 from external_object_mentions m
+      join external_objects o on o.id = m.object_id and o.company_id = m.company_id
+      where m.company_id = ${issues.companyId} and m.source_issue_id = ${issues.id}
+        and ${matches}
+    )` : undefined,
+    statuses.includes("none") ? sql`not ${hasObject}` : undefined,
+  )!;
+}
+
+function issueLabelIdsCondition(companyId: string, labelIds: string[]): SQL {
+  return sql`exists (
+    select 1 from ${issueLabels}
+    where ${issueLabels.companyId} = ${companyId}
+      and ${issueLabels.issueId} = ${issues.id}
+      and ${inArray(issueLabels.labelId, labelIds)}
+  )`;
+}
+
+// Match the workspace displayed by issue-filters.ts, not both stored workspace IDs.
+// The policy's explicit default wins over the primary workspace fallback.
+function issueWorkspaceIdsCondition(workspaceIds: string[]): SQL {
+  const defaultWorkspaceId = sql`(
+    SELECT COALESCE(NULLIF(p.execution_workspace_policy->>'defaultProjectWorkspaceId', ''),
+      (SELECT pw.id::text FROM project_workspaces pw
+       WHERE pw.project_id = p.id AND pw.is_primary = true LIMIT 1))
+    FROM projects p WHERE p.id = ${issues.projectId} AND p.company_id = ${issues.companyId}
+  )`;
+  return or(
+    and(
+      inArray(issues.executionWorkspaceId, workspaceIds),
+      sql`NOT EXISTS (
+        SELECT 1 FROM execution_workspaces ew
+        WHERE ew.id = ${issues.executionWorkspaceId}
+          AND ew.company_id = ${issues.companyId}
+          AND ew.mode = 'shared_workspace'
+          AND COALESCE(ew.project_workspace_id, ${issues.projectWorkspaceId})::text = ${defaultWorkspaceId}
+      )`,
+    ),
+    and(
+      isNull(issues.executionWorkspaceId),
+      inArray(issues.projectWorkspaceId, workspaceIds),
+      sql`${issues.projectWorkspaceId}::text IS DISTINCT FROM ${defaultWorkspaceId}`,
+    ),
+  )!;
+}
+
 async function blockedInboxIssueConditions(
   dbOrTx: any,
   companyId: string,
@@ -6350,6 +6485,9 @@ async function blockedInboxIssueConditions(
     conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
   if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
   if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
+  if (filters?.liveOnly) conditions.push(issueHasLiveRunCondition());
+  if (filters?.externalObjectStatuses?.length)
+    conditions.push(issueExternalObjectStatusesCondition(filters.externalObjectStatuses));
   const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
     filters?.assigneeAgentId,
   );
@@ -6367,7 +6505,7 @@ async function blockedInboxIssueConditions(
     );
   if (filters?.assigneeUserId)
     conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
-  if (touchedByUserId)
+  if (touchedByUserId && touchedByUserId !== unreadForUserId)
     conditions.push(touchedByUserCondition(companyId, touchedByUserId));
   if (inboxArchivedByUserId)
     conditions.push(
@@ -6377,6 +6515,8 @@ async function blockedInboxIssueConditions(
     conditions.push(unreadForUserCondition(companyId, unreadForUserId));
   if (filters?.projectId)
     conditions.push(eq(issues.projectId, filters.projectId));
+  if (filters?.projectIds?.length)
+    conditions.push(inArray(issues.projectId, filters.projectIds));
   if (filters?.workspaceId) {
     conditions.push(
       or(
@@ -6385,6 +6525,10 @@ async function blockedInboxIssueConditions(
       )!,
     );
   }
+  if (filters?.workspaceIds?.length)
+    conditions.push(issueWorkspaceIdsCondition(filters.workspaceIds));
+  if (filters?.labelIds?.length)
+    conditions.push(issueLabelIdsCondition(companyId, filters.labelIds));
   if (filters?.executionWorkspaceId)
     conditions.push(
       eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
@@ -8198,6 +8342,12 @@ export function issueService(db: Db) {
       const rawSearch = filters?.q?.trim() ?? "";
       const hasSearch = rawSearch.length > 0;
       const taskSearch = parseTaskSearch(rawSearch);
+      // Search embeds the conditions in its own CTE, where issue_activity is
+      // not in scope, so it keeps the per-row EXISTS.
+      const activityRollup =
+        touchedByUserId && touchedByUserId !== unreadForUserId && !hasSearch
+          ? issueActivityRollup(companyId, touchedByUserId)
+          : undefined;
       if (filters?.createdFromIssueId) {
         conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
       }
@@ -8234,6 +8384,9 @@ export function issueService(db: Db) {
         conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
       if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
       if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
+      if (filters?.liveOnly) conditions.push(issueHasLiveRunCondition());
+      if (filters?.externalObjectStatuses?.length)
+        conditions.push(issueExternalObjectStatusesCondition(filters.externalObjectStatuses));
       if (assigneeAgentFilter === null) {
         conditions.push(isNull(issues.assigneeAgentId));
       } else if (assigneeAgentFilter) {
@@ -8249,8 +8402,8 @@ export function issueService(db: Db) {
       if (filters?.assigneeUserId) {
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
       }
-      if (touchedByUserId) {
-        conditions.push(touchedByUserCondition(companyId, touchedByUserId));
+      if (touchedByUserId && touchedByUserId !== unreadForUserId) {
+        conditions.push(touchedByUserCondition(companyId, touchedByUserId, activityRollup));
       }
       if (inboxArchivedByUserId) {
         conditions.push(
@@ -8262,6 +8415,8 @@ export function issueService(db: Db) {
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
+      if (filters?.projectIds?.length)
+        conditions.push(inArray(issues.projectId, filters.projectIds));
       if (filters?.workspaceId) {
         conditions.push(
           or(
@@ -8270,6 +8425,10 @@ export function issueService(db: Db) {
           )!,
         );
       }
+      if (filters?.workspaceIds?.length)
+        conditions.push(issueWorkspaceIdsCondition(filters.workspaceIds));
+      if (filters?.labelIds?.length)
+        conditions.push(issueLabelIdsCondition(companyId, filters.labelIds));
       if (filters?.executionWorkspaceId) {
         conditions.push(
           eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
@@ -8326,7 +8485,9 @@ export function issueService(db: Db) {
       }
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;
-      const issueSource = db.select(issueListSelect).from(issues);
+      const issueSource = activityRollup
+        ? db.select(issueListSelect).from(issues).leftJoin(activityRollup.source, activityRollup.on)
+        : db.select(issueListSelect).from(issues);
       const searchedSource = hasSearch
         ? issueSource.innerJoin(sql`(
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
@@ -8342,6 +8503,7 @@ export function issueService(db: Db) {
             searchOrder,
             sortField: filters?.sortField,
             sortDir: filters?.sortDir,
+            activityRollup,
           }),
         );
       const pageQuery =
@@ -8506,6 +8668,24 @@ export function issueService(db: Db) {
 
       const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
       if (filters?.readCondition) conditions.push(filters.readCondition);
+      if (filters?.createdFromIssueId)
+        conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
+      if (filters?.descendantOf) {
+        conditions.push(sql<boolean>`
+          ${issues.id} IN (
+            WITH RECURSIVE descendants(id) AS (
+              SELECT ${issues.id} FROM ${issues}
+              WHERE ${issues.companyId} = ${companyId} AND ${issues.parentId} = ${filters.descendantOf}
+              UNION
+              SELECT ${issues.id} FROM ${issues}
+              JOIN descendants ON ${issues.parentId} = descendants.id
+              WHERE ${issues.companyId} = ${companyId}
+            ) SELECT id FROM descendants
+          )
+        `);
+      }
+      const lowTrustCondition = lowTrustBoundaryIssueCondition(companyId, filters?.lowTrustBoundary);
+      if (lowTrustCondition) conditions.push(lowTrustCondition);
       if (!filters?.q?.trim()) {
         conditions.push(isNull(issues.conversationAgentId));
         if (!filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
@@ -8521,6 +8701,9 @@ export function issueService(db: Db) {
         conditions.push(inArray(issues.priority, filters.priorities as (typeof issues.priority.enumValues)[number][]));
       if (filters?.createdByAny?.length) conditions.push(issueCreatorAnyCondition(filters.createdByAny));
       if (filters?.assigneeAny?.length) conditions.push(issueAssigneeAnyCondition(filters.assigneeAny));
+      if (filters?.liveOnly) conditions.push(issueHasLiveRunCondition());
+      if (filters?.externalObjectStatuses?.length)
+        conditions.push(issueExternalObjectStatusesCondition(filters.externalObjectStatuses));
       const assigneeAgentFilter = parseIssueAssigneeAgentFilter(
         filters?.assigneeAgentId,
       );
@@ -8532,10 +8715,19 @@ export function issueService(db: Db) {
       }
       if (filters?.unassignedBoth)
         conditions.push(isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId));
+      if (filters?.participantAgentId) conditions.push(participatedByAgentCondition(companyId, filters.participantAgentId));
       if (filters?.assigneeUserId)
         conditions.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+      // unreadForUserCondition already requires touchedByUserCondition for the
+      // same user; repeating it scans activity_log a second time.
+      if (filters?.touchedByUserId && filters.touchedByUserId !== filters.unreadForUserId)
+        conditions.push(touchedByUserCondition(companyId, filters.touchedByUserId));
+      if (filters?.inboxArchivedByUserId) conditions.push(inboxVisibleForUserCondition(companyId, filters.inboxArchivedByUserId));
+      if (filters?.unreadForUserId) conditions.push(unreadForUserCondition(companyId, filters.unreadForUserId));
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
+      if (filters?.projectIds?.length)
+        conditions.push(inArray(issues.projectId, filters.projectIds));
       if (filters?.workspaceId) {
         conditions.push(
           or(
@@ -8544,12 +8736,23 @@ export function issueService(db: Db) {
           )!,
         );
       }
+      if (filters?.workspaceIds?.length)
+        conditions.push(issueWorkspaceIdsCondition(filters.workspaceIds));
+      if (filters?.labelIds?.length)
+        conditions.push(issueLabelIdsCondition(companyId, filters.labelIds));
       if (filters?.executionWorkspaceId)
         conditions.push(
           eq(issues.executionWorkspaceId, filters.executionWorkspaceId),
         );
+      if (filters?.labelId) conditions.push(issueLabelIdsCondition(companyId, [filters.labelId]));
       if (filters?.parentId)
         conditions.push(eq(issues.parentId, filters.parentId));
+      if (filters?.updatedSince) {
+        const since = new Date(filters.updatedSince);
+        if (Number.isFinite(since.getTime())) conditions.push(gt(issues.updatedAt, since));
+      }
+      if (filters?.excludeRoutineExecutions && !filters?.originKind && !filters?.originId)
+        conditions.push(ne(issues.originKind, "routine_execution"));
       if (filters?.originKind)
         conditions.push(eq(issues.originKind, filters.originKind));
       if (filters?.originKindPrefix)
@@ -8565,10 +8768,15 @@ export function issueService(db: Db) {
       }
       if (!shouldIncludePluginOperationIssues(filters))
         conditions.push(nonPluginOperationIssueCondition());
-      const [row] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(issues)
-        .where(and(...conditions));
+      const rawSearch = filters?.q?.trim() ?? "";
+      const issueSource = db.select({ count: sql<number>`count(*)` }).from(issues);
+      const searchedSource = rawSearch
+        ? issueSource.innerJoin(sql`(
+            ${taskSearchCtes(companyId, parseTaskSearch(rawSearch), true, and(...conditions), filters?.readCondition)}
+            SELECT m.id FROM matched m
+          ) task_search`, sql`task_search.id = ${issues.id}`)
+        : issueSource;
+      const [row] = await searchedSource.where(and(...conditions));
       return Number(row?.count ?? 0);
     },
 

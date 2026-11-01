@@ -4468,6 +4468,38 @@ export function issueRoutes(
     return null;
   }
 
+  // Set-valued Inbox filters; responds 400 and returns null when one is invalid.
+  function parseIssueSetFilters(req: Request, res: Response) {
+    const split = (raw: unknown) => typeof raw === "string"
+      ? raw.split(",").map((value) => value.trim())
+      : undefined;
+    const projectIds = split(req.query.projectIds);
+    const workspaceIds = split(req.query.workspaceIds);
+    const labelIds = split(req.query.labelIds);
+    const externalObjectStatuses = split(req.query.externalObjectStatuses);
+    const liveOnly = parseOptionalBooleanQuery(req.query.liveOnly);
+    for (const [key, ids] of [["projectIds", projectIds], ["workspaceIds", workspaceIds], ["labelIds", labelIds]] as const) {
+      if (req.query[key] !== undefined && (!ids || ids.length > 50 || ids.some((id) => !isUuidLike(id)))) {
+        res.status(400).json({ error: `${key} must be a comma-separated list of up to 50 UUIDs` });
+        return null;
+      }
+    }
+    if (req.query.externalObjectStatuses !== undefined && (
+      !externalObjectStatuses || externalObjectStatuses.length > 7
+      || externalObjectStatuses.some((status) => ![
+        "failed", "waiting", "running", "auth_required", "unreachable", "stale", "none",
+      ].includes(status))
+    )) {
+      res.status(400).json({ error: "externalObjectStatuses must be a comma-separated list of known statuses" });
+      return null;
+    }
+    if (liveOnly === null) {
+      res.status(400).json({ error: "liveOnly must be true or false when provided" });
+      return null;
+    }
+    return { projectIds, workspaceIds, labelIds, externalObjectStatuses, liveOnly: liveOnly === true };
+  }
+
   function shouldIncludeDocumentAnnotations(req: Request) {
     if (
       req.query.includeAnnotations === "false" ||
@@ -8428,6 +8460,8 @@ export function issueRoutes(
       res.status(400).json({ error: "unassignedBoth must be true or false when provided" });
       return;
     }
+    const setFilters = parseIssueSetFilters(req, res);
+    if (!setFilters) return;
     if (rawAssigneeAny !== undefined && (
       !assigneeAny?.length || assigneeAny.length > 50
       || assigneeAny.some((value) => value !== "unassigned" && value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
@@ -8516,6 +8550,7 @@ export function issueRoutes(
       assigneeAny,
       assigneeAgentId,
       unassignedBoth: unassignedBoth === true,
+      ...setFilters,
       participantAgentId: req.query.participantAgentId as string | undefined,
       assigneeUserId,
       touchedByUserId,
@@ -8739,11 +8774,32 @@ export function issueRoutes(
     const hasPlanDocument = parseOptionalBooleanQuery(
       req.query.hasPlanDocument,
     );
-    if (attention !== "blocked") {
-      res
-        .status(400)
-        .json({ error: "issues/count currently requires attention=blocked" });
+    if (attention !== undefined && attention !== "blocked") {
+      res.status(400).json({ error: "attention must be 'blocked' when provided" });
       return;
+    }
+    if (attention === undefined && req.actor.type !== "board") {
+      res.status(403).json({ error: "Ordinary issue count requires board authentication" });
+      return;
+    }
+    const userFilters = ["assigneeUserId", "touchedByUserId", "inboxArchivedByUserId", "unreadForUserId"] as const;
+    const resolvedUserFilters: Record<(typeof userFilters)[number], string | undefined> = {
+      assigneeUserId: undefined,
+      touchedByUserId: undefined,
+      inboxArchivedByUserId: undefined,
+      unreadForUserId: undefined,
+    };
+    for (const key of userFilters) {
+      const raw = req.query[key];
+      if (raw !== undefined && typeof raw !== "string") {
+        res.status(400).json({ error: `${key} must be a user ID or 'me'` });
+        return;
+      }
+      if (raw === "me" && (req.actor.type !== "board" || !req.actor.userId)) {
+        res.status(403).json({ error: `${key}=me requires board authentication` });
+        return;
+      }
+      resolvedUserFilters[key] = raw === "me" && req.actor.type === "board" ? req.actor.userId : raw;
     }
     if (req.query.limit !== undefined || req.query.offset !== undefined) {
       res
@@ -8761,6 +8817,8 @@ export function issueRoutes(
       res.status(400).json({ error: "unassignedBoth must be true or false when provided" });
       return;
     }
+    const setFilters = parseIssueSetFilters(req, res);
+    if (!setFilters) return;
     if (rawAssigneeAny !== undefined && (
       !assigneeAny?.length || assigneeAny.length > 50
       || assigneeAny.some((value) => value !== "unassigned" && value !== "user:me" && (!/^(agent|user):[0-9a-f-]+$/i.test(value) || !isUuidLike(value.split(":")[1] ?? "")))
@@ -8804,15 +8862,19 @@ export function issueRoutes(
 
     const blockedCountFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
-      attention: "blocked",
+      attention: attention === "blocked" ? "blocked" as const : undefined,
+      touchedByUserId: resolvedUserFilters.touchedByUserId,
+      inboxArchivedByUserId: resolvedUserFilters.inboxArchivedByUserId,
+      unreadForUserId: resolvedUserFilters.unreadForUserId,
       status: req.query.status as string | string[] | undefined,
       priorities,
       createdByAny,
       assigneeAny,
       assigneeAgentId: req.query.assigneeAgentId as string | undefined,
       unassignedBoth: unassignedBoth === true,
+      ...setFilters,
       participantAgentId: req.query.participantAgentId as string | undefined,
-      assigneeUserId: req.query.assigneeUserId as string | undefined,
+      assigneeUserId: resolvedUserFilters.assigneeUserId,
       projectId: req.query.projectId as string | undefined,
       workspaceId: req.query.workspaceId as string | undefined,
       executionWorkspaceId: req.query.executionWorkspaceId as

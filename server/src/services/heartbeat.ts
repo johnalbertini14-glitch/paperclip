@@ -1817,6 +1817,24 @@ export function heartbeatService(
     return recovery.buildRunOutputSilence(run, now);
   }
 
+  async function buildRunOutputSilenceForRuns(
+    runs: Array<Pick<
+      typeof heartbeatRuns.$inferSelect,
+      | "id"
+      | "companyId"
+      | "status"
+      | "lastOutputAt"
+      | "lastOutputSeq"
+      | "lastOutputStream"
+      | "processStartedAt"
+      | "startedAt"
+      | "createdAt"
+    >>,
+    now = new Date(),
+  ) {
+    return recovery.buildRunOutputSilenceForRuns(runs, now);
+  }
+
   async function reconcileResolvedDependencyWakes(opts?: {
     runId?: string | null;
     companyId?: string | null;
@@ -5286,6 +5304,7 @@ export function heartbeatService(
     },
 
     buildRunOutputSilence,
+    buildRunOutputSilenceForRuns,
 
     tickTimers,
 

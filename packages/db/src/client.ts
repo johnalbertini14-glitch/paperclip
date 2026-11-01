@@ -257,7 +257,7 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // A long advisory-lock transaction must not borrow the normal pool that its
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
-const dedicatedDbFactories = new WeakMap<object, () => Db>();
+const dedicatedDbFactories = new WeakMap<object, (overrides?: DatabaseClientOptions) => Db>();
 
 export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>): Promise<T> {
   const factory = dedicatedDbFactories.get(db);
@@ -265,6 +265,24 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
   const dedicated = factory();
   try { return await action(dedicated); }
   finally { await dedicated.$client.end({ timeout: 1 }); }
+}
+
+// Short liveness writes (controller lease renewals) must land while the normal
+// pool is saturated, or every running run is aborted at once. One small
+// idle-reaped side pool per originating Db and purpose; null outside createDb.
+const sharedSideDbs = new WeakMap<object, Map<string, Db>>();
+
+export function sharedSideDb(db: Db, applicationName: string, maxConnections = 2): Db | null {
+  const factory = dedicatedDbFactories.get(db);
+  if (!factory) return null;
+  let byName = sharedSideDbs.get(db);
+  if (!byName) { byName = new Map(); sharedSideDbs.set(db, byName); }
+  let side = byName.get(applicationName);
+  if (!side) {
+    side = factory({ maxConnections, idleTimeoutSeconds: 30, applicationName });
+    byName.set(applicationName, side);
+  }
+  return side;
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {
@@ -281,8 +299,8 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   // message cannot establish that replay is safe. Leave retries to callers
   // that know the complete operation is idempotent.
   const db = installDatabaseWorkSignals(drizzlePg(sql, { schema }), owner);
-  dedicatedDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+  dedicatedDbFactories.set(db, (overrides) => createDbClient(url, {
+    ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock", ...overrides,
   }, db));
   return db;
 }

@@ -1034,6 +1034,61 @@ describeEmbeddedPostgres("attention service", () => {
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
   });
 
+  it("matches newer runs per failed agent/key with issueId-first, taskId-fallback and unresolved keys", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ATK");
+    const [issueA, issueB, issueC, issueX] = await Promise.all(["A", "B", "C", "X"].map((suffix, index) => insertIssue({
+      companyId,
+      identifier: `ATK-${index + 1}`,
+      title: `Key ${suffix}`,
+      status: "in_progress",
+    })));
+    const at = (minute: number) => new Date(Date.UTC(2026, 6, 9, 12, minute));
+    const run = (agentId: string, status: string, contextSnapshot: Record<string, unknown>, minute: number) => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      status,
+      contextSnapshot,
+      createdAt: at(minute),
+      updatedAt: at(minute),
+      finishedAt: at(minute),
+    });
+    const failed = {
+      taskFallback: run(workerId, "failed", { issueId: issueA }, 10),
+      otherIssueSameTask: run(workerId, "failed", { issueId: issueB }, 10),
+      olderOnly: run(workerId, "failed", { issueId: issueC }, 30),
+      unresolvedEmpty: run(workerId, "failed", { prompt: "no key" }, 10),
+      unresolvedOtherAgent: run(reviewerId, "failed", {}, 10),
+    };
+    await db.insert(heartbeatRuns).values([
+      ...Object.values(failed),
+      // issueId null -> taskId is the key: suppresses taskFallback.
+      run(workerId, "succeeded", { issueId: null, taskId: issueA }, 11),
+      // issueId wins over taskId, and another agent's run never counts: issueB stays.
+      run(workerId, "succeeded", { issueId: issueX, taskId: issueB }, 12),
+      run(reviewerId, "succeeded", { issueId: issueB }, 12),
+      // Only older than the failed run: issueC stays.
+      run(workerId, "succeeded", { issueId: issueC }, 20),
+      // Empty-string issueId is the unresolved key for the worker only.
+      run(workerId, "succeeded", { issueId: "", taskId: issueC }, 13),
+    ]);
+    await db.insert(heartbeatRunEvents).values(Object.values(failed).map((row) => ({
+      companyId,
+      runId: row.id,
+      agentId: row.agentId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+      createdAt: row.createdAt,
+    })));
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
+      .toEqual([failed.otherIssueSameTask.id, failed.olderOnly.id, failed.unresolvedOtherAgent.id].sort());
+  });
+
   it("enriches interaction details with project, workspace, plan metadata, and images", async () => {
     const { companyId, workerId } = await seedCompany("ATE");
     const projectId = randomUUID();

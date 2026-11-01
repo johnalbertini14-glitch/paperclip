@@ -7,7 +7,7 @@ import {
   silenceStartedAt,
 } from "../domain/policy.js";
 import { WatchdogDecisionApplicationError } from "./types.js";
-import type { RunProcessController, WatchdogRunReader, WatchdogWriter } from "./ports.js";
+import type { FindLatestDecisionResult, RunProcessController, WatchdogRunReader, WatchdogWriter } from "./ports.js";
 import type {
   RunOutputSilenceSummary,
   RunSnapshot,
@@ -40,34 +40,79 @@ export function createBuildRunOutputSilence(deps: BuildRunOutputSilenceDeps) {
       deps.reader.findLatestDecision(run.companyId, run.id, now),
       deps.reader.findOpenStaleRunEvaluation(run.companyId, run.id),
     ]);
-    const { dismissedFalsePositive, quietUntilDecision } = decisionState;
-    const isRunningRun = run.status === "running";
-    const silenceAgeMsValue = isRunningRun ? silenceAgeMs(run, now) : null;
-    const level = classifySilenceLevel({
-      isRunningRun,
-      silenceAgeMs: silenceAgeMsValue,
-      dismissedFalsePositive,
-      snoozed: Boolean(quietUntilDecision),
-      suspicionThresholdMs: deps.suspicionThresholdMs,
-      criticalThresholdMs: deps.criticalThresholdMs,
-    });
+    return summarizeRunOutputSilence(deps, run, now, decisionState, evaluation);
+  };
+}
 
-    return {
-      lastOutputAt: run.lastOutputAt ?? null,
-      lastOutputSeq: run.lastOutputSeq ?? 0,
-      lastOutputStream: run.lastOutputStream === "stdout" || run.lastOutputStream === "stderr"
-        ? run.lastOutputStream
-        : null,
-      silenceStartedAt: silenceStartedAt(run),
-      silenceAgeMs: silenceAgeMsValue,
-      level,
-      suspicionThresholdMs: deps.suspicionThresholdMs,
-      criticalThresholdMs: deps.criticalThresholdMs,
-      snoozedUntil: dismissedFalsePositive ? null : quietUntilDecision?.snoozedUntil ?? null,
-      evaluationIssueId: evaluation?.id ?? null,
-      evaluationIssueIdentifier: evaluation?.identifier ?? null,
-      evaluationIssueAssigneeAgentId: evaluation?.assigneeAgentId ?? null,
-    };
+/**
+ * List variant of `buildRunOutputSilence`: two batched reads per company
+ * instead of three reads per run, with identical per-run results.
+ */
+export function createBuildRunOutputSilenceForRuns(deps: BuildRunOutputSilenceDeps) {
+  return async function buildRunOutputSilenceForRuns(
+    runs: BuildRunOutputSilenceRunInput[],
+    now: Date,
+  ): Promise<RunOutputSilenceSummary[]> {
+    const runIdsByCompany = new Map<string, string[]>();
+    for (const run of runs) {
+      const runIds = runIdsByCompany.get(run.companyId) ?? [];
+      runIds.push(run.id);
+      runIdsByCompany.set(run.companyId, runIds);
+    }
+    const reads = new Map(await Promise.all([...runIdsByCompany].map(async ([companyId, runIds]) => {
+      const [decisions, evaluations] = await Promise.all([
+        deps.reader.findLatestDecisionsForRuns(companyId, runIds, now),
+        deps.reader.findOpenStaleRunEvaluationsForRuns(companyId, runIds),
+      ]);
+      return [companyId, { decisions, evaluations }] as const;
+    })));
+    return runs.map((run) => {
+      const read = reads.get(run.companyId);
+      return summarizeRunOutputSilence(
+        deps,
+        run,
+        now,
+        read?.decisions.get(run.id) ?? { dismissedFalsePositive: false, quietUntilDecision: null },
+        read?.evaluations.get(run.id) ?? null,
+      );
+    });
+  };
+}
+
+function summarizeRunOutputSilence(
+  deps: BuildRunOutputSilenceDeps,
+  run: BuildRunOutputSilenceRunInput,
+  now: Date,
+  decisionState: FindLatestDecisionResult,
+  evaluation: EvaluationIssueSnapshot | null,
+): RunOutputSilenceSummary {
+  const { dismissedFalsePositive, quietUntilDecision } = decisionState;
+  const isRunningRun = run.status === "running";
+  const silenceAgeMsValue = isRunningRun ? silenceAgeMs(run, now) : null;
+  const level = classifySilenceLevel({
+    isRunningRun,
+    silenceAgeMs: silenceAgeMsValue,
+    dismissedFalsePositive,
+    snoozed: Boolean(quietUntilDecision),
+    suspicionThresholdMs: deps.suspicionThresholdMs,
+    criticalThresholdMs: deps.criticalThresholdMs,
+  });
+
+  return {
+    lastOutputAt: run.lastOutputAt ?? null,
+    lastOutputSeq: run.lastOutputSeq ?? 0,
+    lastOutputStream: run.lastOutputStream === "stdout" || run.lastOutputStream === "stderr"
+      ? run.lastOutputStream
+      : null,
+    silenceStartedAt: silenceStartedAt(run),
+    silenceAgeMs: silenceAgeMsValue,
+    level,
+    suspicionThresholdMs: deps.suspicionThresholdMs,
+    criticalThresholdMs: deps.criticalThresholdMs,
+    snoozedUntil: dismissedFalsePositive ? null : quietUntilDecision?.snoozedUntil ?? null,
+    evaluationIssueId: evaluation?.id ?? null,
+    evaluationIssueIdentifier: evaluation?.identifier ?? null,
+    evaluationIssueAssigneeAgentId: evaluation?.assigneeAgentId ?? null,
   };
 }
 

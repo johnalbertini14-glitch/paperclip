@@ -1,6 +1,7 @@
 export {
   createDb,
   withDedicatedDbConnection,
+  sharedSideDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,

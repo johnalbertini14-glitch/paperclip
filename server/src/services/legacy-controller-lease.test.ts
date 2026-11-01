@@ -114,6 +114,29 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { watch.stop(); vi.useRealTimers(); }
   });
 
+  // Production 2026-10-31 18:20:40: the pool saturated and all 8 runs lost the
+  // lease in the same second because the renew UPDATE queued behind the pool.
+  it("renews while every normal pool connection is held", async () => {
+    const run = await seed();
+    const saturated = createDb(database.connectionString, { maxConnections: 1 });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let holding!: () => void;
+    const isHolding = new Promise<void>(resolve => { holding = resolve; });
+    const holder = saturated.transaction(async tx => { await tx.execute(sql`select 1`); holding(); await held; });
+    await isHolding;
+    const controller = new AbortController();
+    let watch: ReturnType<typeof watchLegacyControllerLease> | undefined;
+    try {
+      watch = watchLegacyControllerLease(saturated, { ...run, controllerLeaseExpiresAt: new Date(Date.now() + 1500) }, controller);
+      await expect(watch.assertOwned("dispatching")).resolves.toBeUndefined();
+      expect(controller.signal.aborted).toBe(false);
+      const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(saved.executionStage).toBe("dispatching");
+      expect(saved.controllerLeaseExpiresAt!.getTime() - Date.now()).toBeGreaterThan(50_000);
+    } finally { watch?.stop(); release(); await holder; await saturated.$client.end({ timeout: 1 }); }
+  });
+
   it("leaves native controller ownership to the native coordinator", () => {
     expect(legacyControllerClaim("native")).toEqual({});
   });

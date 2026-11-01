@@ -49,7 +49,7 @@ import type {
 } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
-import { memoAttentionRunProjection } from "./attention-run-projection.js";
+import { attentionNewerRunsSql, memoAttentionRunProjection } from "./attention-run-projection.js";
 import { budgetService } from "./budgets.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -1719,45 +1719,37 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const failedRows = await listAttentionExhaustedRuns(db, companyId);
       const failedIssueIds = failedRows.map((row) => readRunIssueId(row.contextSnapshot));
-      const failedAgentIds = [...new Set(failedRows.map((row) => row.agentId))];
       const oldestFailedRunCreatedAt = failedRows.reduce<Date | null>((oldest, row) => {
         if (!oldest || row.createdAt < oldest) return row.createdAt;
         return oldest;
       }, null);
-      // Restrict newer-run lookup to keys produced by failed rows. Preserve
-      // readRunIssueId's issueId/taskId fallback and its unresolved null key.
-      const failedRunIssueId = sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
-      const failedRunTaskId = sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`;
+      // Newer-run lookup bounded to the exact (agent, key) pairs of failed rows:
+      // one LIMIT 1 probe per pair on the existing issueId/taskId expression
+      // indexes, never a scan of the failed-run date window. Keys follow
+      // readRunIssueId (issueId first, taskId fallback, unresolved null key).
+      // No branch evaluates context_snapshot on the heap except the per-agent
+      // unresolved-key probe; the taskId branch proves "issueId is null" via the
+      // issueId index (exact btree quals are not rechecked), so the large JSONB
+      // is never detoasted for the candidate rows (production: 102 s -> 0.6 s).
       const failedIssueIdValues = [...new Set(failedIssueIds.filter((id): id is string => typeof id === "string" && id.length > 0))];
       const hasUnresolvedFailedKey = failedIssueIds.some((id) => id === null);
-      const failedRunKeyScope = or(
-        failedIssueIdValues.length > 0 ? inArray(failedRunIssueId, failedIssueIdValues) : undefined,
-        failedIssueIdValues.length > 0 ? and(sql`${failedRunIssueId} is null`, inArray(failedRunTaskId, failedIssueIdValues)) : undefined,
-        hasUnresolvedFailedKey
-          ? sql`(${failedRunIssueId} = '' or (${failedRunIssueId} is null and (${failedRunTaskId} is null or ${failedRunTaskId} = '')))`
-          : undefined,
-      );
-      // Resolve the same issueId-first key as readRunIssueId, then return only
-      // the latest timestamp per agent/key instead of transferring retry history.
-      const resolvedRunKey = sql<string | null>`case when ${failedRunIssueId} is not null then nullif(${failedRunIssueId}, '') else nullif(${failedRunTaskId}, '') end`;
-      const newerRunsQuery = oldestFailedRunCreatedAt && failedAgentIds.length > 0
+      const failedRunPairs = [...new Map(failedRows.map((row, index) => {
+        const key = failedIssueIds[index] ?? null;
+        return [`${row.agentId}:${key ?? ""}`, [row.agentId, key] as const];
+      })).values()].sort(([a, x], [b, y]) => (a + ":" + (x ?? "")).localeCompare(b + ":" + (y ?? "")));
+      const newerRunsQuery = oldestFailedRunCreatedAt && failedRunPairs.length > 0
         ? memoAttentionRunProjection(db, companyId, JSON.stringify([
-          [...failedAgentIds].sort(), [...failedIssueIdValues].sort(),
-          hasUnresolvedFailedKey, oldestFailedRunCreatedAt.toISOString(),
-        ]), () => db
-          .select({
-            agentId: heartbeatRuns.agentId,
-            runKey: resolvedRunKey,
-            createdAt: sql<Date>`max(${heartbeatRuns.createdAt})`.mapWith(heartbeatRuns.createdAt),
-          })
-          .from(heartbeatRuns)
-          .where(and(
-            eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.agentId, failedAgentIds),
-            gt(heartbeatRuns.createdAt, oldestFailedRunCreatedAt),
-            failedRunKeyScope,
-          ))
-          .groupBy(heartbeatRuns.agentId, resolvedRunKey))
+          failedRunPairs, hasUnresolvedFailedKey, oldestFailedRunCreatedAt.toISOString(),
+        ]), async () => {
+          const rows = (await db.execute(attentionNewerRunsSql(companyId, failedRunPairs, oldestFailedRunCreatedAt))) as unknown as Iterable<{ agentId: string; runKey: string | null; createdAt: Date | string | null }>;
+          return [...rows]
+            .filter((row) => row.createdAt !== null)
+            .map((row) => ({
+              agentId: row.agentId,
+              runKey: row.runKey,
+              createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt as string),
+            }));
+        })
         : null;
       const [failedIssueMap, failedImageMap, newerRuns] = await Promise.all([
         issueSummaryMap(db, companyId, failedIssueIds, readCondition),
