@@ -2205,6 +2205,47 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(unread.map((issue: { id: string }) => issue.id)).toEqual([ids.otherNewer]);
   });
 
+  it("orders default list pages by rolled-up comment and activity times and keeps page order", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const ids = { a: randomUUID(), b: randomUUID(), c: randomUUID(), d: randomUUID(), e: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    await db.insert(companies).values([
+      { id: companyId, name: "Paperclip", issuePrefix: `D${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+      { id: otherCompanyId, name: "Other", issuePrefix: `E${otherCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false },
+    ]);
+    await db.insert(issues).values([
+      ...Object.entries(ids).map(([key, id]) => ({
+        id, companyId, title: `Default order ${key}`, status: "todo", priority: key === "e" ? "high" : "medium",
+        createdAt: t(0), updatedAt: t(key === "d" ? 20 : 0),
+      })),
+    ]);
+    // a: latest activity at 40; b: latest comment at 30; c: only an inbox-local log at 90 (ignored);
+    // d: only updated_at 20; e: high priority sorts first regardless of activity.
+    await db.insert(activityLog).values([
+      { companyId, actorType: "user", actorId: "u", action: "issue.updated", entityType: "issue", entityId: ids.a, createdAt: t(40) },
+      { companyId, actorType: "user", actorId: "u", action: "issue.read_marked", entityType: "issue", entityId: ids.c, createdAt: t(90) },
+      { companyId: otherCompanyId, actorType: "user", actorId: "u", action: "issue.updated", entityType: "issue", entityId: ids.d, createdAt: t(99) },
+    ]);
+    await db.insert(issueComments).values([
+      { companyId, issueId: ids.b, authorUserId: "u", body: "later", createdAt: t(30) },
+    ]);
+
+    const listIds = async (filters: Parameters<typeof svc.list>[1]) =>
+      (await svc.list(companyId, filters)).map((issue: { id: string }) => issue.id);
+    const expected = [ids.e, ids.a, ids.b, ids.d, ids.c];
+    await expect(listIds({})).resolves.toEqual(expected);
+    await expect(listIds({ limit: 200 })).resolves.toEqual(expected);
+    await expect(listIds({ limit: 2 })).resolves.toEqual(expected.slice(0, 2));
+    await expect(listIds({ limit: 2, offset: 2 })).resolves.toEqual(expected.slice(2, 4));
+    // c and e tie at no counted activity, so the id tiebreak orders them.
+    await expect(listIds({ limit: 3, sortField: "updated", sortDir: "asc" }))
+      .resolves.toEqual([...[ids.c, ids.e].sort(), ids.d]);
+    await expect(listIds({ limit: 10, priorities: ["medium"] })).resolves.toEqual(expected.slice(1));
+    const page = await svc.list(companyId, { limit: 1 });
+    expect(page[0]).toMatchObject({ id: ids.e, title: "Default order e", priority: "high" });
+  });
+
   it("orders touched lists by the latest non-inbox activity and counts only participation actions", async () => {
     const companyId = randomUUID();
     const otherCompanyId = randomUUID();

@@ -35,6 +35,7 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import type { PgSelect, SelectedFields } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -2988,6 +2989,7 @@ type IssueActivityRollup = {
   on: SQL;
   latestLogAt: SQL<Date | null>;
   touched: SQL<boolean | null>;
+  comments?: { source: SQL; on: SQL; latestCommentAt: SQL<Date | null> };
 };
 
 function issueActivityRollup(companyId: string, userId: string): IssueActivityRollup {
@@ -3017,11 +3019,47 @@ function issueActivityRollup(companyId: string, userId: string): IssueActivityRo
   };
 }
 
+// Default lists sort every visible candidate by canonical last activity before
+// LIMIT, so the per-row MAX probes ran for ~15.6k issues per page (S149: 380k
+// buffers, 14-26 s per GET /issues?limit=200 on production). Grouped passes
+// restricted to the list's own candidate ids let the planner probe the indexes
+// for small filtered lists and hash one scan for large ones.
+function issueListActivityRollup(companyId: string, candidateIds: SQL): IssueActivityRollup {
+  return {
+    source: sql`(
+      SELECT ${activityLog.entityId} AS entity_id, MAX(${activityLog.createdAt}) AS latest_log_at
+      FROM ${activityLog}
+      WHERE ${activityLog.companyId} = ${companyId}
+        AND ${activityLog.entityType} = 'issue'
+        AND ${activityLog.entityId} IN (SELECT candidate.id::text FROM (${candidateIds}) candidate)
+        AND ${activityLog.action} NOT IN (${sql.join(
+          ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
+          sql`, `,
+        )})
+      GROUP BY ${activityLog.entityId}
+    ) issue_activity`,
+    on: sql`issue_activity.entity_id = ${issues.id}::text`,
+    latestLogAt: sql<Date | null>`issue_activity.latest_log_at`,
+    touched: sql<boolean | null>`NULL::boolean`,
+    comments: {
+      source: sql`(
+        SELECT ${issueComments.issueId} AS issue_id, MAX(${issueComments.createdAt}) AS latest_comment_at
+        FROM ${issueComments}
+        WHERE ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.issueId} IN (SELECT candidate.id FROM (${candidateIds}) candidate)
+        GROUP BY ${issueComments.issueId}
+      ) issue_comment_activity`,
+      on: sql`issue_comment_activity.issue_id = ${issues.id}`,
+      latestCommentAt: sql<Date | null>`issue_comment_activity.latest_comment_at`,
+    },
+  };
+}
+
 function issueCanonicalLastActivityAtExpr(
   companyId: string,
   activityRollup?: IssueActivityRollup,
 ) {
-  const latestCommentAt = issueLatestCommentAtExpr(companyId);
+  const latestCommentAt = activityRollup?.comments?.latestCommentAt ?? issueLatestCommentAtExpr(companyId);
   const latestLogAt = activityRollup?.latestLogAt ?? issueLatestLogAtExpr(companyId);
   return sql<Date>`
     GREATEST(
@@ -8485,36 +8523,61 @@ export function issueService(db: Db) {
       }
       const priorityOrder = sql`CASE ${issues.priority} WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
       const searchOrder = sql<number>`-task_search.score`;
-      const issueSource = activityRollup
-        ? db.select(issueListSelect).from(issues).leftJoin(activityRollup.source, activityRollup.on)
-        : db.select(issueListSelect).from(issues);
-      const searchedSource = hasSearch
-        ? issueSource.innerJoin(sql`(
+      // Both rollups read this CTE; a CTE referenced twice is materialized, so
+      // the list predicate runs once per page.
+      const listCandidates = !activityRollup && !hasSearch && filters?.sortField !== "id"
+        ? db.$with("list_candidates").as(db.select({ id: issues.id }).from(issues).where(and(...conditions)))
+        : undefined;
+      const orderRollup = activityRollup ??
+        (listCandidates ? issueListActivityRollup(companyId, sql`SELECT list_candidates.id FROM list_candidates`) : undefined);
+      // Drizzle select builders mutate in place, so one shaper serves the id
+      // page and the full-row query alike.
+      const shapeListQuery = <T extends PgSelect>(query: T): T => {
+        if (orderRollup) query.leftJoin(orderRollup.source, orderRollup.on);
+        if (orderRollup?.comments) query.leftJoin(orderRollup.comments.source, orderRollup.comments.on);
+        if (hasSearch) {
+          query.innerJoin(sql`(
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
-          ) task_search`, sql`task_search.id = ${issues.id}`)
-        : issueSource;
-      const baseQuery = searchedSource
-        .where(and(...conditions))
-        .orderBy(
+          ) task_search`, sql`task_search.id = ${issues.id}`);
+        }
+        query.where(and(...conditions)).orderBy(
           ...issueListOrderBy(companyId, {
             hasSearch,
             priorityOrder,
             searchOrder,
             sortField: filters?.sortField,
             sortDir: filters?.sortDir,
-            activityRollup,
+            activityRollup: orderRollup,
           }),
         );
-      const pageQuery =
-        offset > 0
-          ? limit === undefined
-            ? baseQuery.offset(offset)
-            : baseQuery.limit(limit).offset(offset)
-          : limit === undefined
-            ? baseQuery
-            : baseQuery.limit(limit);
-      const rows = (await pageQuery).map((row) => ({
+        if (limit !== undefined) query.limit(limit);
+        if (offset > 0) query.offset(offset);
+        return query;
+      };
+      const listSelect = <TSelection extends SelectedFields>(selection: TSelection) =>
+        (listCandidates ? db.with(listCandidates) : db).select(selection).from(issues).$dynamic();
+      const fullRowsQuery = () => db.select(issueListSelect).from(issues).$dynamic();
+      // A page sorts only ids, then reads the wide list columns for that page:
+      // carrying ~2 KB rows of every candidate through the sort cost ~6 s (S149).
+      let pageRows: Awaited<ReturnType<typeof fullRowsQuery>>;
+      if (limit === undefined) {
+        pageRows = await shapeListQuery(listSelect(issueListSelect));
+      } else {
+        const pageIds = (await shapeListQuery(listSelect({ id: issues.id })))
+          .map((row) => row.id);
+        const byId = new Map<string, (typeof pageRows)[number]>();
+        for (const chunk of chunkList(pageIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+          const fetched = await fullRowsQuery()
+            .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk)));
+          for (const row of fetched) byId.set(row.id, row);
+        }
+        pageRows = pageIds.flatMap((id) => {
+          const row = byId.get(id);
+          return row ? [row] : [];
+        });
+      }
+      const rows = pageRows.map((row) => ({
         ...row,
         description: decodeDatabaseTextPreview(
           row.description,
