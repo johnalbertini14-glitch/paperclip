@@ -3071,6 +3071,105 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(comments[0]?.metadata).toBeNull();
   });
 
+  it("derives comment attribution only from issue-linked, activity-linked and own runs", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const ids = { ctx: randomUUID(), act: randomUUID(), own: randomUUID(), other: randomUUID() };
+    const runIds = { ctx: randomUUID(), act: randomUUID(), own: randomUUID(), other: randomUUID(), old: randomUUID() };
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Attributed comments", status: "todo", priority: "medium" },
+      { id: otherIssueId, companyId, title: "Other issue", status: "todo", priority: "medium" },
+    ]);
+
+    const run = (id: string, snapshotIssueId: string, start: string, end: string) => ({
+      id,
+      companyId,
+      agentId,
+      contextSnapshot: { issueId: snapshotIssueId },
+      createdAt: new Date(start),
+      startedAt: new Date(start),
+      finishedAt: new Date(end),
+      logStore: "local_file",
+      logRef: `${id}.ndjson`,
+      logBytes: 128,
+    });
+    await db.insert(heartbeatRuns).values([
+      run(runIds.ctx, issueId, "2026-05-12T22:58:00.000Z", "2026-05-12T23:05:00.000Z"),
+      run(runIds.act, otherIssueId, "2026-05-12T23:18:00.000Z", "2026-05-12T23:25:00.000Z"),
+      run(runIds.own, otherIssueId, "2020-01-01T00:00:00.000Z", "2020-01-01T00:01:00.000Z"),
+      run(runIds.other, otherIssueId, "2026-05-12T23:45:00.000Z", "2026-05-12T23:55:00.000Z"),
+      run(runIds.old, issueId, "2020-01-01T00:00:00.000Z", "2020-01-01T00:01:00.000Z"),
+    ]);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: issueId,
+      runId: runIds.act,
+    });
+    const comment = (id: string, at: string, createdByRunId: string | null = null) => ({
+      id,
+      companyId,
+      issueId,
+      authorUserId: "local-board",
+      createdByRunId,
+      body: id,
+      createdAt: new Date(at),
+      updatedAt: new Date(at),
+    });
+    await db.insert(issueComments).values([
+      comment(ids.ctx, "2026-05-12T23:00:00.000Z"),
+      comment(ids.act, "2026-05-12T23:20:00.000Z"),
+      comment(ids.own, "2026-05-12T23:40:00.000Z", runIds.own),
+      comment(ids.other, "2026-05-12T23:50:00.000Z"),
+    ]);
+
+    const logs: Record<string, string> = {
+      [`${runIds.ctx}.ndjson`]: `comment id: ${ids.ctx}\n`,
+      [`${runIds.act}.ndjson`]: `comment id: ${ids.act}\n`,
+      [`${runIds.other}.ndjson`]: `comment id: ${ids.other}\n`,
+      [`${runIds.old}.ndjson`]: `comment id: ${ids.ctx}\n`,
+    };
+    const read = vi.spyOn(getRunLogStore(), "read").mockImplementation(async (handle) => ({
+      content: logs[handle.logRef] ?? "",
+    }));
+    try {
+      const comments = await svc.listComments(issueId, { order: "asc", limit: 50 });
+      const byId = new Map(comments.map((c) => [c.id, c]));
+      expect(byId.get(ids.ctx)).toMatchObject({ derivedCreatedByRunId: runIds.ctx, derivedAuthorSource: "run_log_comment_post" });
+      expect(byId.get(ids.act)).toMatchObject({ derivedCreatedByRunId: runIds.act, derivedAuthorSource: "run_log_comment_post" });
+      expect(byId.get(ids.own)).toMatchObject({ derivedCreatedByRunId: runIds.own, derivedAuthorSource: "run_id" });
+      expect(byId.get(ids.other)?.derivedAuthorAgentId ?? null).toBeNull();
+      const readRefs = read.mock.calls.map(([handle]) => handle.logRef);
+      expect(readRefs).not.toContain(`${runIds.other}.ndjson`);
+      expect(readRefs).not.toContain(`${runIds.old}.ndjson`);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("includes blockedBy summaries on list rows in one batched pass", async () => {
     const companyId = randomUUID();
     const blockerId = randomUUID();

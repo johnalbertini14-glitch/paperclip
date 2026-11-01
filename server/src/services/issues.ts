@@ -7482,21 +7482,33 @@ export function issueService(db: Db) {
       })
       .from(heartbeatRuns)
       .where(
+        // (issue-linked AND overlapping window) OR own run, written as
+        // (issue-linked OR own) AND (window OR own) so the id set stays a
+        // top-level semi-join over the ctx-issue / activity indexes instead of
+        // an OR-filtered scan of every company run (S151).
         and(
           eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.id} in (
+            select h.id
+            from ${heartbeatRuns} h
+            where h.company_id = ${companyId}
+              and h.context_snapshot ->> 'issueId' = ${issueId}
+            union
+            select a.run_id
+            from ${activityLog} a
+            where a.company_id = ${companyId}
+              and a.entity_type = 'issue'
+              and a.entity_id = ${issueId}
+              and a.run_id is not null
+            ${ownRunIds.length > 0
+              ? sql`union
+            select o.id
+            from ${heartbeatRuns} o
+            where o.id in (${sql.join(ownRunIds.map((id) => sql`${id}`), sql`, `)})`
+              : sql``}
+          )`,
           or(
             and(
-              or(
-                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-                sql`exists (
-                  select 1
-                  from ${activityLog}
-                  where ${activityLog.companyId} = ${companyId}
-                    and ${activityLog.entityType} = 'issue'
-                    and ${activityLog.entityId} = ${issueId}
-                    and ${activityLog.runId} = ${heartbeatRuns.id}
-                )`,
-              ),
               sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${minCommentCreatedAt}::timestamptz`,
               sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${maxCommentCreatedAt}::timestamptz`,
             ),
