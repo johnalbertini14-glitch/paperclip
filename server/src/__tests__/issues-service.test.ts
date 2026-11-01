@@ -2246,6 +2246,51 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(page[0]).toMatchObject({ id: ids.e, title: "Default order e", priority: "high" });
   });
 
+  it("bounds shallow page activity rollups by the cut row without changing page order", async () => {
+    const companyId = randomUUID();
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix: `K${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false,
+    });
+    // x/y: earlier bucket, y only wins on activity; m1..m4: cut bucket, m3/m4 move up on
+    // activity after the cut row's updated_at, m2 only has activity before it.
+    const rows = [
+      { key: "x", priority: "critical", updated: 5 },
+      { key: "y", priority: "critical", updated: 0, log: 60 },
+      { key: "m1", priority: "medium", updated: 30 },
+      { key: "m2", priority: "medium", updated: 10, log: 15 },
+      { key: "m3", priority: "medium", updated: 0, log: 45 },
+      { key: "m4", priority: "medium", updated: 0, comment: 35 },
+      { key: "m5", priority: "medium", updated: 20 },
+      { key: "l1", priority: "low", updated: 90 },
+    ].map((row) => ({ ...row, id: randomUUID() }));
+    await db.insert(issues).values(rows.map((row) => ({
+      id: row.id, companyId, title: `Bound ${row.key}`, status: "todo", priority: row.priority,
+      createdAt: t(0), updatedAt: t(row.updated),
+    })));
+    await db.insert(activityLog).values(rows.filter((row) => row.log !== undefined).map((row) => ({
+      companyId, actorType: "user", actorId: "u", action: "issue.updated", entityType: "issue", entityId: row.id, createdAt: t(row.log!),
+    })));
+    await db.insert(issueComments).values(rows.filter((row) => row.comment !== undefined).map((row) => ({
+      companyId, issueId: row.id, authorUserId: "u", body: "c", createdAt: t(row.comment!),
+    })));
+    const key = new Map(rows.map((row) => [row.id, row.key]));
+    const listKeys = async (filters: Parameters<typeof svc.list>[1]) =>
+      (await svc.list(companyId, filters)).map((issue: { id: string }) => key.get(issue.id));
+
+    const full = await listKeys({});
+    expect(full).toEqual(["y", "x", "m3", "m4", "m1", "m5", "m2", "l1"]);
+    const fullUpdated = await listKeys({ sortField: "updated" });
+    expect(fullUpdated).toEqual(["l1", "y", "m3", "m4", "m1", "m5", "m2", "x"]);
+    for (let limit = 1; limit <= 4; limit += 1) {
+      for (let offset = 0; offset <= 8; offset += 1) {
+        await expect(listKeys({ limit, offset })).resolves.toEqual(full.slice(offset, offset + limit));
+        await expect(listKeys({ limit, offset, sortField: "updated", sortDir: "desc" }))
+          .resolves.toEqual(fullUpdated.slice(offset, offset + limit));
+      }
+    }
+  });
+
   it("orders touched lists by the latest non-inbox activity and counts only participation actions", async () => {
     const companyId = randomUUID();
     const otherCompanyId = randomUUID();

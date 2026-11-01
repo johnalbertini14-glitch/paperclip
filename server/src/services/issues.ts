@@ -3055,6 +3055,80 @@ function issueListActivityRollup(companyId: string, candidateIds: SQL): IssueAct
   };
 }
 
+// Shallow newest-first pages (default priority order, or updated desc) only
+// need exact last-activity keys for rows that can reach the page. Last
+// activity is never older than updated_at, so the N-th candidate by (bucket,
+// updated_at desc, id desc), N = offset + limit, bounds the page: rows in later
+// buckets can't reach it, and in the cut bucket only activity at or after the
+// cut row's updated_at can change the order of rows that do. Earlier buckets
+// (fewer than N rows) get per-id probes. The recent activity is materialized
+// so the planner reads it by created_at instead of probing ~9k ids. S150 on
+// production, offset 0: 154k -> 70k buffers, 7.5-13 s -> 0.8-1.0 s, same ids
+// in the same order. Deep pages keep the full rollup: per-id probes for every
+// candidate cost more than one hashed scan (offset 30000: 154k -> 362k).
+const ISSUE_LIST_TOPK_MAX_ROWS = 2000;
+
+async function issueListTopKPageIds(
+  dbOrTx: any,
+  companyId: string,
+  where: SQL | undefined,
+  bucket: SQL,
+  limit: number,
+  offset: number,
+): Promise<string[]> {
+  const localInboxActions = sql.join(
+    ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS.map((action) => sql`${action}`),
+    sql`, `,
+  );
+  const rows = await dbOrTx.execute(sql`
+    WITH list_candidates AS MATERIALIZED (
+      SELECT ${issues.id} AS id, ${bucket} AS bucket, ${issues.updatedAt} AS updated_at
+      FROM ${issues}
+      WHERE ${where ?? sql`true`}
+    ),
+    cut AS MATERIALIZED (
+      SELECT bucket, updated_at FROM list_candidates
+      ORDER BY bucket ASC, updated_at DESC, id DESC
+      OFFSET ${offset + limit - 1} LIMIT 1
+    ),
+    scope AS MATERIALIZED (
+      SELECT lc.id, lc.bucket, lc.updated_at,
+        CASE WHEN lc.bucket = cut.bucket THEN cut.updated_at END AS since
+      FROM list_candidates lc LEFT JOIN cut ON true
+      WHERE cut.bucket IS NULL OR lc.bucket <= cut.bucket
+    ),
+    recent_activity AS MATERIALIZED (
+      SELECT a.entity_id, MAX(a.created_at) AS latest_log_at
+      FROM ${activityLog} a
+      WHERE a.company_id = ${companyId} AND a.entity_type = 'issue'
+        AND a.created_at >= (SELECT updated_at FROM cut)
+        AND a.action NOT IN (${localInboxActions})
+      GROUP BY a.entity_id
+    )
+    SELECT s.id
+    FROM scope s
+    LEFT JOIN recent_activity ON s.since IS NOT NULL AND recent_activity.entity_id = s.id::text
+    ORDER BY s.bucket ASC,
+      GREATEST(
+        s.updated_at,
+        COALESCE((
+          SELECT MAX(c.created_at) FROM ${issueComments} c
+          WHERE c.company_id = ${companyId} AND c.issue_id = s.id
+            AND c.created_at >= COALESCE(s.since, '-infinity'::timestamptz)
+        ), to_timestamp(0)),
+        COALESCE(CASE WHEN s.since IS NOT NULL THEN recent_activity.latest_log_at ELSE (
+          SELECT MAX(a.created_at) FROM ${activityLog} a
+          WHERE a.company_id = ${companyId} AND a.entity_type = 'issue' AND a.entity_id = s.id::text
+            AND a.action NOT IN (${localInboxActions})
+        ) END, to_timestamp(0))
+      ) DESC,
+      s.updated_at DESC, s.id DESC
+    LIMIT ${limit} OFFSET ${offset}
+  `);
+  const resultRows = Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>);
+  return resultRows.map((row) => String((row as { id: unknown }).id));
+}
+
 function issueCanonicalLastActivityAtExpr(
   companyId: string,
   activityRollup?: IssueActivityRollup,
@@ -8564,8 +8638,14 @@ export function issueService(db: Db) {
       if (limit === undefined) {
         pageRows = await shapeListQuery(listSelect(issueListSelect));
       } else {
-        const pageIds = (await shapeListQuery(listSelect({ id: issues.id })))
-          .map((row) => row.id);
+        const topKBucket = !listCandidates || offset + limit > ISSUE_LIST_TOPK_MAX_ROWS
+          ? undefined
+          : filters?.sortField === "updated"
+            ? (filters.sortDir === "asc" ? undefined : sql`0`)
+            : priorityOrder;
+        const pageIds = topKBucket
+          ? await issueListTopKPageIds(db, companyId, and(...conditions), topKBucket, limit, offset)
+          : (await shapeListQuery(listSelect({ id: issues.id }))).map((row) => row.id);
         const byId = new Map<string, (typeof pageRows)[number]>();
         for (const chunk of chunkList(pageIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
           const fetched = await fullRowsQuery()
