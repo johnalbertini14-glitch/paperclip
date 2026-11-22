@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import {
@@ -2203,6 +2203,287 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     await expect(svc.countUnreadTouchedByUser(companyId, userId, "todo")).resolves.toBe(1);
     const unread = await svc.list(companyId, { status: "todo", touchedByUserId: userId, unreadForUserId: userId });
     expect(unread.map((issue: { id: string }) => issue.id)).toEqual([ids.otherNewer]);
+  });
+
+  it("counts activity-touched issues from the cached touched set, incrementally and after a rescan (G23)", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user-g23";
+    const otherUserId = "other-user-g23";
+    const ids = { first: randomUUID(), later: randomUUID(), deleted: randomUUID(), other: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `G${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    // Touched only through activity: not created by or assigned to the user, no own comment.
+    await db.insert(issues).values(
+      Object.entries(ids).map(([key, id]) => ({
+        id, companyId, title: `G23 ${key}`, status: "todo", priority: "medium", createdByUserId: otherUserId, createdAt: t(0),
+      })),
+    );
+    await db.insert(issueComments).values(
+      Object.values(ids).map((issueId) => ({ companyId, issueId, authorUserId: otherUserId, body: "news", createdAt: t(30) })),
+    );
+    const touch = (entityId: string, actorId = userId, action = "issue.updated") =>
+      ({ companyId, actorType: "user", actorId, action, entityType: "issue", entityId, createdAt: t(5) });
+    await db.insert(activityLog).values([
+      touch(ids.first),
+      touch(ids.deleted),
+      touch(ids.other, otherUserId),
+      touch(ids.other, userId, "issue.read_marked"),
+    ]);
+    const unread = { status: "todo", touchedByUserId: userId, unreadForUserId: userId, inboxArchivedByUserId: userId };
+    const listIds = async () =>
+      (await svc.list(companyId, unread)).map((issue: { id: string }) => issue.id).sort();
+
+    await expect(svc.count(companyId, unread)).resolves.toBe(2);
+    await expect(svc.count(companyId, { touchedByUserId: userId })).resolves.toBe(2);
+    expect(await listIds()).toEqual([ids.first, ids.deleted].sort());
+
+    // A row written after the first scan, with a created_at inside the overlap, is picked up incrementally.
+    await db.insert(activityLog).values({ ...touch(ids.later), createdAt: new Date(Date.now() - 5 * 60 * 1000) });
+    await expect(svc.count(companyId, unread)).resolves.toBe(3);
+    expect(await listIds()).toEqual([ids.first, ids.later, ids.deleted].sort());
+
+    // Deletions are only seen by the periodic full rescan.
+    await db.delete(activityLog).where(eq(activityLog.entityId, ids.deleted));
+    await expect(svc.count(companyId, unread)).resolves.toBe(3);
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60 * 1000);
+    try {
+      await expect(svc.count(companyId, unread)).resolves.toBe(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(await listIds()).toEqual([ids.first, ids.later].sort());
+
+    // Concurrent callers share one scan and agree.
+    await expect(Promise.all([svc.count(companyId, unread), svc.count(companyId, unread)])).resolves.toEqual([2, 2]);
+  });
+
+  it("counts comment-touched issues from the cached touched set, incrementally and after a rescan (G24)", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user-g24";
+    const otherUserId = "other-user-g24";
+    const ids = { first: randomUUID(), later: randomUUID(), deleted: randomUUID(), other: randomUUID() };
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `H${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    // Touched only through the user's own comments: no creator/assignee match, no activity.
+    await db.insert(issues).values(
+      Object.entries(ids).map(([key, id]) => ({
+        id, companyId, title: `G24 ${key}`, status: "todo", priority: "medium", createdByUserId: otherUserId, createdAt: t(0),
+      })),
+    );
+    const comment = (issueId: string, authorUserId: string, createdAt: Date) =>
+      ({ companyId, issueId, authorUserId, body: `${authorUserId} says`, createdAt });
+    await db.insert(issueComments).values([
+      comment(ids.first, userId, t(5)),
+      comment(ids.deleted, userId, t(5)),
+      ...Object.values(ids).map((issueId) => comment(issueId, otherUserId, t(30))),
+    ]);
+    const unread = { status: "todo", touchedByUserId: userId, unreadForUserId: userId, inboxArchivedByUserId: userId };
+    const touched = { touchedByUserId: userId };
+    const listIds = async () =>
+      (await svc.list(companyId, touched)).map((issue: { id: string }) => issue.id).sort();
+
+    await expect(svc.count(companyId, unread)).resolves.toBe(2);
+    await expect(svc.count(companyId, touched)).resolves.toBe(2);
+    expect(await listIds()).toEqual([ids.first, ids.deleted].sort());
+
+    // A comment written after the first scan, with a created_at inside the overlap, is picked up incrementally.
+    await db.insert(issueComments).values(comment(ids.later, userId, new Date(Date.now() - 5 * 60 * 1000)));
+    await expect(svc.count(companyId, touched)).resolves.toBe(3);
+    expect(await listIds()).toEqual([ids.first, ids.later, ids.deleted].sort());
+
+    // Hard deletes are only seen by the periodic full rescan.
+    await db.delete(issueComments).where(and(eq(issueComments.issueId, ids.deleted), eq(issueComments.authorUserId, userId)));
+    await expect(svc.count(companyId, touched)).resolves.toBe(3);
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60 * 1000);
+    try {
+      await expect(svc.count(companyId, touched)).resolves.toBe(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(await listIds()).toEqual([ids.first, ids.later].sort());
+    await expect(svc.count(companyId, unread)).resolves.toBe(1);
+  });
+
+  it("reads my last comment time from the cached touched state at microsecond precision (G25)", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user-g25";
+    const otherUserId = "other-user-g25";
+    const ids = { micro: randomUUID(), later: randomUUID(), plain: randomUUID() };
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `G${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values(
+      Object.entries(ids).map(([key, id]) => ({
+        id, companyId, title: `G25 ${key}`, status: "todo", priority: "medium", createdByUserId: otherUserId,
+        createdAt: new Date(Date.UTC(2026, 9, 1, 12, 0)),
+      })),
+    );
+    const at = async (issueId: string, authorUserId: string, ts: string) => {
+      const [row] = await db
+        .insert(issueComments)
+        .values({ companyId, issueId, authorUserId, body: `${authorUserId} says` })
+        .returning({ id: issueComments.id });
+      await db.execute(sql`update ${issueComments} set created_at = ${ts}::timestamptz where id = ${row.id}`);
+    };
+    // micro: mine is newer than the other author's by 400 microseconds, inside the same JS millisecond.
+    await at(ids.micro, otherUserId, "2026-10-01 12:30:00.000500+00");
+    await at(ids.micro, userId, "2026-10-01 12:30:00.000900+00");
+    // later: the other author is newer until I comment again.
+    await at(ids.later, userId, "2026-10-01 12:10:00+00");
+    await at(ids.later, otherUserId, "2026-10-01 12:20:00+00");
+    // plain: two own comments; the newest one counts.
+    await at(ids.plain, userId, "2026-10-01 12:05:00+00");
+    await at(ids.plain, userId, "2026-10-01 12:40:00+00");
+    await at(ids.plain, otherUserId, "2026-10-01 12:30:00+00");
+    const unread = { status: "todo", touchedByUserId: userId, unreadForUserId: userId, inboxArchivedByUserId: userId };
+    const listUnread = async () =>
+      (await svc.list(companyId, unread)).map((issue: { id: string }) => issue.id).sort();
+
+    await expect(svc.count(companyId, unread)).resolves.toBe(1);
+    expect(await listUnread()).toEqual([ids.later]);
+
+    // A new own comment inside the incremental overlap marks it read again.
+    await db.insert(issueComments).values({
+      companyId, issueId: ids.later, authorUserId: userId, body: "mine", createdAt: new Date(Date.now() - 60 * 1000),
+    });
+    await expect(svc.count(companyId, unread)).resolves.toBe(0);
+    expect(await listUnread()).toEqual([]);
+  });
+
+  it("resurfaces archived issues from cached status-change times, incrementally and for new archives (G26)", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user-g26";
+    const otherUserId = "other-user-g26";
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    const keys = ["after", "before", "doneOpen", "doneClosed", "doneClosedThenBlocked", "sameStatus", "late", "fresh"] as const;
+    const ids = Object.fromEntries(keys.map((key) => [key, randomUUID()])) as Record<(typeof keys)[number], string>;
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `G${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    const completedAt: Partial<Record<(typeof keys)[number], Date>> = {
+      doneOpen: t(15), doneClosed: t(5), doneClosedThenBlocked: t(5),
+    };
+    await db.insert(issues).values(
+      keys.map((key) => ({
+        id: ids[key], companyId, title: `G26 ${key}`, status: "todo", priority: "medium", createdByUserId: otherUserId,
+        createdAt: t(0), completedAt: completedAt[key] ?? null,
+      })),
+    );
+    const change = (key: (typeof keys)[number], status: string, at: Date, previous = "todo") => ({
+      companyId, actorType: "user", actorId: otherUserId, action: "issue.updated", entityType: "issue",
+      entityId: ids[key], details: { status, _previous: { status: previous } }, createdAt: at,
+    });
+    await db.insert(activityLog).values([
+      change("after", "blocked", t(20)),
+      change("before", "blocked", t(5)),
+      change("doneOpen", "done", t(20)),
+      change("doneClosed", "done", t(20)),
+      change("doneClosedThenBlocked", "done", t(20)),
+      change("doneClosedThenBlocked", "blocked", t(25), "done"),
+      change("sameStatus", "blocked", t(20), "blocked"),
+      change("fresh", "in_review", t(20)),
+    ]);
+    const archive = (key: (typeof keys)[number]) => ({ companyId, issueId: ids[key], userId, archivedAt: t(10) });
+    await db.insert(issueInboxArchives).values(keys.filter((key) => key !== "fresh").map(archive));
+    const filters = { inboxArchivedByUserId: userId };
+    const hidden = async () => {
+      const visible = new Set((await svc.list(companyId, filters)).map((issue: { id: string }) => issue.id));
+      return keys.filter((key) => !visible.has(ids[key]));
+    };
+
+    // Visible: the 3 resurfaced archives, the never-archived "fresh" one.
+    await expect(svc.count(companyId, filters)).resolves.toBe(4);
+    expect(await hidden()).toEqual(["before", "doneClosed", "sameStatus", "late"]);
+
+    // A status change committed after the first scan, inside the overlap, resurfaces "before".
+    await db.insert(activityLog).values(change("before", "in_review", new Date(Date.now() - 60 * 1000)));
+    // A newly archived issue is read in full, including changes older than the last scan.
+    await db.insert(issueInboxArchives).values(archive("fresh"));
+    await expect(svc.count(companyId, filters)).resolves.toBe(5);
+    expect(await hidden()).toEqual(["doneClosed", "sameStatus", "late"]);
+  });
+
+  it("reads other authors' older comments from the cached map and probes only recent ones (G27)", async () => {
+    const companyId = randomUUID();
+    const userId = "board-user-g27";
+    const otherUserId = "other-user-g27";
+    const keys = ["oldOther", "oldMine", "recentOther", "agent", "none", "deleted"] as const;
+    const ids = Object.fromEntries(keys.map((key) => [key, randomUUID()])) as Record<(typeof keys)[number], string>;
+    const t = (minutes: number) => new Date(Date.UTC(2026, 9, 1, 12, minutes));
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `G${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    // All touched through creation; my last touch is the creation time unless I comment.
+    await db.insert(issues).values(
+      keys.map((key) => ({
+        id: ids[key], companyId, title: `G27 ${key}`, status: "todo", priority: "medium", createdByUserId: userId, createdAt: t(0),
+      })),
+    );
+    const comment = (key: (typeof keys)[number], authorUserId: string | null, createdAt: Date) =>
+      ({ companyId, issueId: ids[key], authorUserId, body: "says", createdAt });
+    const recent = () => new Date(Date.now() - 60 * 1000);
+    await db.insert(issueComments).values([
+      comment("oldOther", otherUserId, t(10)),
+      comment("oldMine", otherUserId, t(10)),
+      comment("oldMine", userId, t(20)),
+      comment("recentOther", userId, t(10)),
+      comment("recentOther", otherUserId, recent()),
+      comment("agent", null, t(30)),
+      comment("none", userId, t(10)),
+      comment("deleted", otherUserId, t(10)),
+    ]);
+    const unread = { status: "todo", touchedByUserId: userId, unreadForUserId: userId, inboxArchivedByUserId: userId };
+    const listUnread = async () =>
+      (await svc.list(companyId, unread)).map((issue: { id: string }) => issue.id).sort();
+    const expectUnread = async (expected: Array<(typeof keys)[number]>) => {
+      const want = expected.map((key) => ids[key]).sort();
+      await expect(svc.count(companyId, unread)).resolves.toBe(want.length);
+      expect(await listUnread()).toEqual(want);
+    };
+
+    await expectUnread(["oldOther", "recentOther", "agent", "deleted"]);
+
+    // Comments after the cached cutoff are seen by the bounded probe without a rescan.
+    await db.insert(issueComments).values([comment("none", otherUserId, recent()), comment("oldMine", null, recent())]);
+    // My own newer comment marks a cached-unread issue read.
+    await db.insert(issueComments).values(comment("oldOther", userId, recent()));
+    await expect(svc.count(companyId, unread)).resolves.toBe(5);
+
+    // A hard-deleted comment stays in the cached map until the full rescan.
+    await db.delete(issueComments).where(eq(issueComments.issueId, ids.deleted));
+    await expect(svc.count(companyId, unread)).resolves.toBe(5);
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 11 * 60 * 1000);
+    try {
+      await expect(svc.count(companyId, unread)).resolves.toBe(4);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    await expectUnread(["oldMine", "recentOther", "agent", "none"]);
+
+    // Concurrent callers share one scan and agree.
+    await expect(Promise.all([svc.count(companyId, unread), svc.count(companyId, unread)])).resolves.toEqual([4, 4]);
   });
 
   it("orders default list pages by rolled-up comment and activity times and keeps page order", async () => {

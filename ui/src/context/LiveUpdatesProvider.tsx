@@ -18,6 +18,8 @@ import {
 import {
   createCoalescingQueryClient,
   createInvalidationBatcher,
+  DEFAULT_INVALIDATION_INTERVAL_MS,
+  type InvalidationThrottle,
 } from "../lib/query-invalidation-batcher";
 import {
   patchRunStatusInList,
@@ -85,6 +87,14 @@ interface LiveEventSubscription {
 
 const LiveEventSubscriptionContext =
   createContext<LiveEventSubscription | null>(null);
+
+// Live events refresh these company-wide aggregates at most this often; each
+// refetch costs seconds of database time (badge unread count ~6 s, dashboard).
+const LIVE_AGGREGATE_REFRESH_MS = 15_000;
+export const LIVE_AGGREGATE_THROTTLES: readonly InvalidationThrottle[] = [
+  { queryKeyPrefix: ["sidebar-badges"], minIntervalMs: LIVE_AGGREGATE_REFRESH_MS },
+  { queryKeyPrefix: ["dashboard"], minIntervalMs: LIVE_AGGREGATE_REFRESH_MS },
+];
 
 function dispatchLiveEventToSubscribers(
   subscribers: Set<CompanyLiveEventHandler>,
@@ -1926,9 +1936,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
   // Coalesce the per-event invalidation storm. Optimistic setQueryData writes
   // still pass straight through (immediate); only invalidateQueries is batched
-  // and flushed at most a few times per second.
+  // and flushed at most a few times per second, and the company-wide
+  // aggregates at most once per LIVE_AGGREGATE_REFRESH_MS.
   const invalidationBatcher = useMemo(
-    () => createInvalidationBatcher(queryClient),
+    () => createInvalidationBatcher(queryClient, DEFAULT_INVALIDATION_INTERVAL_MS, LIVE_AGGREGATE_THROTTLES),
     [queryClient],
   );
   const coalescingClient = useMemo(

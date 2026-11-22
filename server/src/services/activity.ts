@@ -42,6 +42,10 @@ export function normalizeActivityLimit(limit: number | undefined) {
 export function activityService(db: Db) {
   const scheduledLivenessBackfills = new Set<string>();
   const issueIdAsText = sql<string>`${issues.id}::text`;
+  // entity_id is text; comparing it to issues.id::text cannot use the issues
+  // primary key, so every activity row scanned the whole issues table. Probe
+  // the PK through a guarded uuid cast and keep the exact text equality.
+  const activityIssueIdAsUuid = sql`(case when ${activityLog.entityId} ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' then ${activityLog.entityId}::uuid end)`;
   const summarizedUsageJson = sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.usageJson} is null then null
@@ -375,6 +379,7 @@ export function activityService(db: Db) {
           issues,
           and(
             eq(activityLog.entityType, sql`'issue'`),
+            eq(issues.id, activityIssueIdAsUuid),
             eq(activityLog.entityId, issueIdAsText),
           ),
         )
@@ -454,17 +459,18 @@ export function activityService(db: Db) {
         .where(
           and(
             eq(heartbeatRuns.companyId, companyId),
-            or(
-              eq(heartbeatRuns.issueId, issueId),
-              sql`exists (
-                select 1
-                from ${activityLog}
-                where ${activityLog.companyId} = ${companyId}
-                  and ${activityLog.entityType} = 'issue'
-                  and ${activityLog.entityId} = ${issueId}
-                  and ${activityLog.runId} = ${heartbeatRuns.id}
-              )`,
-            ),
+            // Resolve the run ids from both indexed sources first. An OR with a
+            // correlated exists made the planner walk every company run.
+            sql`${heartbeatRuns.id} in (
+              select hr.id from heartbeat_runs hr
+              where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
+              union
+              select al.run_id from ${activityLog} al
+              where al.company_id = ${companyId}
+                and al.entity_type = 'issue'
+                and al.entity_id = ${issueId}
+                and al.run_id is not null
+            )`,
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt));

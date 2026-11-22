@@ -83,27 +83,32 @@ export function taskSearchScore(search: TaskSearch): SQL<number> {
  */
 export function taskSearchCtes(companyId: string, search: TaskSearch, includeContext = true, fallbackFilters?: SQL, readCondition?: SQL<boolean>): SQL {
   const n = search.tokens.length;
-  const comments = n === 0 || !includeContext ? sql`SELECT NULL::uuid AS issue_id, 0 AS ord WHERE false`
-    : sql.join(search.patterns.map((_, index) => sql`
+  const none = sql`SELECT NULL::uuid AS issue_id, 0 AS ord WHERE false`;
+  const commentHits = (index: number, scope?: SQL) => !includeContext ? none : sql`
       SELECT c.issue_id, ${index}::int AS ord FROM issue_comments c
-      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL AND ${taskSearchTermMatch(sql`c.body`, search, index)}
+      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL${scope ? sql` AND c.issue_id IN (${scope})` : sql``}
+        AND ${taskSearchTermMatch(sql`c.body`, search, index)}
       GROUP BY c.issue_id
-    `), sql` UNION ALL `);
-  const documents = n === 0 || !includeContext ? sql`SELECT NULL::uuid AS issue_id, 0 AS ord WHERE false`
-    : sql.join(search.patterns.map((_, index) => sql`
+    `;
+  const documentHits = (index: number, scope?: SQL) => !includeContext ? none : sql`
       SELECT d.issue_id, ${index}::int AS ord FROM issue_documents d
       JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-      WHERE d.company_id = ${companyId} AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
+      WHERE d.company_id = ${companyId}${scope ? sql` AND d.issue_id IN (${scope})` : sql``}
+        AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
       GROUP BY d.issue_id
-    `), sql` UNION ALL `);
+    `;
+  const comments = n === 0 || !includeContext ? none
+    : sql.join(search.patterns.map((_, index) => commentHits(index)), sql` UNION ALL `);
+  const documents = n === 0 || !includeContext ? none
+    : sql.join(search.patterns.map((_, index) => documentHits(index)), sql` UNION ALL `);
   const titleTerms = search.patterns.map((_, index) => taskSearchTermMatch(sql`issues.title`, search, index));
   const issueTerms = search.patterns.map((_, index) => sql`(
     ${titleTerms[index]!} OR ${taskSearchTermMatch(sql`issues.identifier`, search, index)}
     OR ${taskSearchTermMatch(sql`issues.description`, search, index)}
   )`);
-  const commentTerms = search.patterns.map((_, index) => sql`issues.id IN (SELECT issue_id FROM comment_matches WHERE ord = ${index})`);
-  const documentTerms = search.patterns.map((_, index) => sql`issues.id IN (SELECT issue_id FROM document_matches WHERE ord = ${index})`);
-  const allTerms = issueTerms.map((term, index) => sql`(${term} OR ${commentTerms[index]!} OR ${documentTerms[index]!})`);
+  const contextTerms = (cte: string) => search.patterns.map((_, index) => sql`issues.id IN (SELECT issue_id FROM ${sql.raw(cte)} WHERE ord = ${index})`);
+  const allTerms = (commentTerms: SQL[], documentTerms: SQL[]) =>
+    issueTerms.map((term, index) => sql`(${term} OR ${commentTerms[index]!} OR ${documentTerms[index]!})`);
   const phraseMatch = (field: SQL) => n > 0 ? sql`coalesce(${field} ILIKE ${search.containsPattern}, false)` : sql`false`;
   const identExact = n > 0 ? sql`lower(issues.identifier) = ${search.identifierQuery}` : sql`false`;
   const identStarts = n > 0 ? sql`issues.identifier ILIKE ${escapeTaskSearchPattern(search.identifierQuery) + "%"}` : sql`false`;
@@ -132,7 +137,9 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
   });
   // Carry flags, not potentially large bodies, through materialized stages.
   // The search page fetches descriptions only for its result window.
-  const flags = (fuzzyMatch: SQL) => sql`
+  const flags = (fuzzyMatch: SQL, commentCte = "comment_matches", documentCte = "document_matches") => {
+    const commentTerms = contextTerms(commentCte), documentTerms = contextTerms(documentCte);
+    return sql`
       SELECT issues.id, issues.identifier, issues.title,
         issues.status, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
         issues.project_id, issues.created_at, issues.updated_at,
@@ -150,31 +157,14 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
         ${coverage(issueTerms)} AS issue_coverage,
         ${coverage(commentTerms)} AS comment_coverage,
         ${coverage(documentTerms)} AS document_coverage,
-        ${coverage(allTerms)} AS token_coverage,
+        ${coverage(allTerms(commentTerms, documentTerms))} AS token_coverage,
         ${fuzzyMatch} AS fuzzy_title,
-        issues.id IN (SELECT issue_id FROM comment_matches) AS comment_match,
-        issues.id IN (SELECT issue_id FROM document_matches) AS document_match
+        issues.id IN (SELECT issue_id FROM ${sql.raw(commentCte)}) AS comment_match,
+        issues.id IN (SELECT issue_id FROM ${sql.raw(documentCte)}) AS document_match
       FROM issues
   `;
-  return sql`
-    WITH comment_matches AS MATERIALIZED (${comments}),
-    document_matches AS MATERIALIZED (${documents}),
-    literal_candidates AS MATERIALIZED (
-      SELECT issues.id FROM issues
-      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
-        AND ${n === 0 ? sql`${search.normalizedQuery.length === 0}` : sql`(
-          ${taskSearchAny(sql`issues.title`, search)}
-          OR ${taskSearchAny(sql`issues.identifier`, search)}
-          OR ${taskSearchAny(sql`issues.description`, search)}
-          OR ${identStarts}
-        )`}
-      UNION SELECT issue_id FROM comment_matches
-      UNION SELECT issue_id FROM document_matches
-    ), search_flags AS MATERIALIZED (
-      ${flags(sql`false`)}
-      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
-        AND issues.id IN (SELECT id FROM literal_candidates)
-    ), literal_matches AS MATERIALIZED (
+  };
+  const rest = sql`literal_matches AS MATERIALIZED (
       SELECT * FROM search_flags
       WHERE ${n === 0 ? sql`true` : sql`token_coverage = ${n} OR ident_exact OR ident_starts`}
     ), fuzzy_candidates AS MATERIALIZED (
@@ -193,4 +183,92 @@ export function taskSearchCtes(companyId: string, search: TaskSearch, includeCon
       WHERE issues.id IN (SELECT id FROM fuzzy_candidates)
     )
   `;
+  // literal_matches keeps only token_coverage = n OR ident_exact OR ident_starts.
+  // One token: the any-token union already is that set and is one scan.
+  const literalCandidates = sql`
+      SELECT issues.id FROM issues
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+        AND ${n === 0 ? sql`${search.normalizedQuery.length === 0}` : sql`(
+          ${taskSearchAny(sql`issues.title`, search)}
+          OR ${taskSearchAny(sql`issues.identifier`, search)}
+          OR ${taskSearchAny(sql`issues.description`, search)}
+          OR ${identStarts}
+        )`}
+      UNION SELECT issue_id FROM comment_matches
+      UNION SELECT issue_id FROM document_matches`;
+  if (n < 2) {
+    return sql`
+    WITH comment_matches AS MATERIALIZED (${comments}),
+    document_matches AS MATERIALIZED (${documents}),
+    literal_candidates AS MATERIALIZED (${literalCandidates}), search_flags AS MATERIALIZED (
+      ${flags(sql`false`)}
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+        AND issues.id IN (SELECT id FROM literal_candidates)
+    ), ${rest}`;
+  }
+  // Two or more tokens: the candidates are identifier matches plus the per-token
+  // intersection. The longest (usually rarest) token is matched first over all
+  // issues; every other token is then checked in one pass over the comments and
+  // documents of those issues only, not over every comment that mentions it.
+  // Identifier matches are in that scope too, so every candidate gets exactly the
+  // comment/document flags of the full scan. The full comment_matches and
+  // document_matches sets are referenced only by fuzzy rows, which are evaluated
+  // only when there is no literal match.
+  const [pivot, ...others] = search.tokens.map((token, index) => ({ index, length: Array.from(token).length }))
+    .sort((left, right) => right.length - left.length || left.index - right.index).map((step) => step.index) as [number, ...number[]];
+  const scope = sql`SELECT id FROM pivot_hits UNION ALL SELECT id FROM ident_hits`;
+  const otherHits = (match: (index: number) => SQL) => sql.join(others.map((index) => sql`(${index}::int, ${match(index)})`), sql`, `);
+  const otherComments = !includeContext ? none : sql`
+      SELECT c.issue_id, hit.ord FROM issue_comments c
+      -- One decompressed copy per comment; each term test would detoast c.body again.
+      CROSS JOIN LATERAL (SELECT c.body || '' AS body OFFSET 0) comment
+      CROSS JOIN LATERAL (VALUES ${otherHits((index) => taskSearchTermMatch(sql`comment.body`, search, index))}) AS hit(ord, matches)
+      WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL AND c.issue_id IN (${scope}) AND hit.matches
+      GROUP BY c.issue_id, hit.ord
+    `;
+  const otherDocuments = !includeContext ? none : sql`
+      SELECT d.issue_id, hit.ord FROM issue_documents d
+      JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+      CROSS JOIN LATERAL (VALUES ${otherHits((index) => sql`(${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})`)}) AS hit(ord, matches)
+      WHERE d.company_id = ${companyId} AND d.issue_id IN (${scope}) AND hit.matches
+      GROUP BY d.issue_id, hit.ord
+    `;
+  const otherTerms = others.map((index) => sql`(${issueTerms[index]!}
+          OR issues.id IN (SELECT issue_id FROM other_comment_hits WHERE ord = ${index})
+          OR issues.id IN (SELECT issue_id FROM other_document_hits WHERE ord = ${index}))`);
+  return sql`
+    WITH comment_matches AS MATERIALIZED (${comments}),
+    document_matches AS MATERIALIZED (${documents}),
+    ident_hits AS MATERIALIZED (
+      SELECT issues.id FROM issues
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`} AND (${identExact} OR ${identStarts})
+    ), pivot_comment_hits AS MATERIALIZED (${commentHits(pivot)}),
+    pivot_document_hits AS MATERIALIZED (${documentHits(pivot)}),
+    pivot_hits AS MATERIALIZED (
+      SELECT issues.id FROM issues
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`} AND ${issueTerms[pivot]!}
+      UNION SELECT issue_id FROM pivot_comment_hits
+      UNION SELECT issue_id FROM pivot_document_hits
+    ), other_comment_hits AS MATERIALIZED (${otherComments}),
+    other_document_hits AS MATERIALIZED (${otherDocuments}),
+    comment_hits AS MATERIALIZED (
+      SELECT issue_id, ord FROM pivot_comment_hits UNION ALL SELECT issue_id, ord FROM other_comment_hits
+    ), document_hits AS MATERIALIZED (
+      SELECT issue_id, ord FROM pivot_document_hits UNION ALL SELECT issue_id, ord FROM other_document_hits
+    ), literal_candidates AS MATERIALIZED (
+      SELECT id FROM ident_hits
+      UNION SELECT candidate.id FROM pivot_hits
+      -- OFFSET 0 keeps this a per-pivot primary-key lookup; flattened, the
+      -- planner tests every issue description of the company instead.
+      CROSS JOIN LATERAL (
+        SELECT issues.id FROM issues
+        WHERE issues.id = pivot_hits.id AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+          AND ${sql.join(otherTerms, sql` AND `)}
+        OFFSET 0
+      ) candidate
+    ), search_flags AS MATERIALIZED (
+      ${flags(sql`false`, "comment_hits", "document_hits")}
+      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+        AND issues.id IN (SELECT id FROM literal_candidates)
+    ), ${rest}`;
 }

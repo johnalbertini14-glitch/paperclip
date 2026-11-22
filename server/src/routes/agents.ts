@@ -483,6 +483,8 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
 
 const AGENT_LIST_SUMMARY_OMITTED_CONFIG_KEYS = ["promptTemplate", "bootstrapPromptTemplate"] as const;
 
+export const DEFAULT_COMPANY_HEARTBEAT_RUN_LIST_LIMIT = 200;
+
 export function agentRoutes(
   db: Db,
   options: {
@@ -6631,7 +6633,12 @@ export function agentRoutes(
     if (!(await assertRunTelemetryReadAllowed(req, res, companyId))) return;
     const agentId = req.query.agentId as string | undefined;
     const limitParam = req.query.limit as string | undefined;
-    const limit = limitParam ? Math.max(1, Math.min(1000, parseInt(limitParam, 10) || 200)) : undefined;
+    // A company-wide list with no limit reads every run the company ever had
+    // (170k rows, minutes of DB time on one pooled connection). Agent-scoped
+    // lists keep the unbounded default the agent detail page relies on.
+    const limit = limitParam
+      ? Math.max(1, Math.min(1000, parseInt(limitParam, 10) || 200))
+      : agentId ? undefined : DEFAULT_COMPANY_HEARTBEAT_RUN_LIST_LIMIT;
     const summary = req.query.summary === "true" || req.query.summary === "1";
     const runs = await heartbeat.list(companyId, agentId, limit, { summary });
     res.json(await runRedactions.redactForRuns(companyId, await Promise.all(runs.map(run => serializeRunListRow(req, run))),

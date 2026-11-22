@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import {
   ArrowRight,
@@ -313,18 +313,18 @@ export function Dashboard() {
     })
     .slice(0, 4), [agentsQuery.data, liveRunsQuery.data]);
   const meaningfulActivity = useMemo(() => meaningfulBoardActivity(activityQuery.data ?? [], 4), [activityQuery.data]);
+  // Sorted so a pulse reorder on the 10 s live-run refetch keeps the same key.
   const contextIssueIds = useMemo(() => [...new Set([
     ...pulseAgents.flatMap(({ run }) => run?.issueId ? [run.issueId] : []),
     ...meaningfulActivity.flatMap((event) => event.entityType === "issue" && event.entityId ? [event.entityId] : []),
-  ])], [pulseAgents, meaningfulActivity]);
+  ])].sort(), [pulseAgents, meaningfulActivity]);
+  const contextIssueIdsKey = contextIssueIds.join(",");
   const contextIssuesQuery = useQuery({
-    queryKey: ["dashboard", "board-operations", "context-issue-ids", companyId, contextIssueIds],
-    queryFn: async ({ signal }) => {
-      const results = await Promise.allSettled(contextIssueIds.map((id) => issuesApi.get(id, { signal })));
-      if (signal.aborted) throw new DOMException("Dashboard issue request aborted", "AbortError");
-      return results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
-    },
+    queryKey: ["dashboard", "board-operations", "context-issue-ids", companyId, contextIssueIdsKey],
+    // One bounded list read instead of one full issue-detail request per id.
+    queryFn: ({ signal }) => issuesApi.list(companyId, { ids: contextIssueIdsKey, limit: contextIssueIds.length }, { signal }),
     enabled: Boolean(companyId) && contextIssueIds.length > 0,
+    placeholderData: keepPreviousData,
   });
   const projectsQuery = useQuery({
     queryKey: queryKeys.projects.list(companyId),

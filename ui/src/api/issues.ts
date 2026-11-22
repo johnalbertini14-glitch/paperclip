@@ -89,6 +89,7 @@ export type IssueListFilters = {
   status?: string;
   priorities?: string;
   labelIds?: string;
+  ids?: string;
   projectIds?: string;
   workspaceIds?: string;
   externalObjectStatuses?: string;
@@ -132,6 +133,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
   if (filters?.status) params.set("status", filters.status);
   if (filters?.priorities) params.set("priorities", filters.priorities);
   if (filters?.labelIds) params.set("labelIds", filters.labelIds);
+  if (filters?.ids) params.set("ids", filters.ids);
   if (filters?.projectIds) params.set("projectIds", filters.projectIds);
   if (filters?.workspaceIds) params.set("workspaceIds", filters.workspaceIds);
   if (filters?.externalObjectStatuses) params.set("externalObjectStatuses", filters.externalObjectStatuses);

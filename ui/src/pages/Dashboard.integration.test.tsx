@@ -36,6 +36,13 @@ async function clickMore() {
   await act(async () => { button!.click(); });
   await flush();
 }
+// Dashboard context issues arrive through one exact-id list read.
+async function contextIssues(_companyId: string, params?: { ids?: string }) {
+  return params?.ids ? params.ids.split(",").map((id) => ({ id, title: id })) : [];
+}
+function contextIdCalls() {
+  return api.issues.mock.calls.flatMap(([, params]) => params?.ids ? [params.ids as string] : []);
+}
 async function mount(activity: unknown[] = [], liveRuns: unknown[] = []) {
   if (!api.agents.getMockImplementation()) api.agents.mockResolvedValue([]);
   if (!api.activity.getMockImplementation()) api.activity.mockResolvedValue(activity);
@@ -353,24 +360,23 @@ describe("Board dashboard rendered attention continuation", () => {
   });
   it("resolves visible off-page issue activity by ID without a general 50-row page", async () => {
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockResolvedValue({ id: "issue-activity", identifier: "PC-99", title: "Off-page activity issue" });
+    api.issues.mockImplementation(async (_companyId: string, params?: { ids?: string }) => params?.ids ? [{ id: "issue-activity", identifier: "PC-99", title: "Off-page activity issue" }] : []);
     await mount([{ id: "event-activity", action: "issue.updated", entityType: "issue", entityId: "issue-activity", actorType: "system", actorId: "system", createdAt: new Date().toISOString(), details: {} }]);
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
-    expect(api.issue).toHaveBeenCalledWith("issue-activity", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(api.issues).toHaveBeenCalledWith("company-1", { ids: "issue-activity", limit: 1 }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(api.issue).not.toHaveBeenCalled();
     await flush();
     expect(host?.textContent).toContain("Off-page activity issue");
   });
   it("loads issue context only for visible issue activity", async () => {
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockImplementation(async (id: string) => ({ id, title: `Title for ${id}` }));
+    api.issues.mockImplementation(contextIssues);
     const client = await mount();
-    expect(api.issue).not.toHaveBeenCalled();
+    expect(contextIdCalls()).toEqual([]);
     api.activity.mockResolvedValue([{ id: "event-2", action: "issue.updated", entityType: "issue", entityId: "issue-1", actorType: "system", actorId: "system", createdAt: new Date().toISOString(), details: {} }]);
     await act(async () => { await client.invalidateQueries({ queryKey: ["activity"] }); });
     await flush();
-    expect(api.issue).toHaveBeenCalledWith("issue-1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(contextIdCalls()).toEqual(["issue-1"]);
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
   });
   it("does not request general issues for project-only activity without live runs", async () => {
@@ -379,36 +385,50 @@ describe("Board dashboard rendered attention continuation", () => {
     await mount([{ id: "event-project", action: "project.updated", entityType: "project", entityId: "project-1", actorType: "system", actorId: "system", createdAt: new Date().toISOString(), details: {} }]);
     expect(api.issues.mock.calls.some(([, params]) => params?.attention === "blocked")).toBe(true);
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
+    expect(contextIdCalls()).toEqual([]);
     expect(api.projects).toHaveBeenCalledWith("company-1");
   });
   it("resolves a visible live run's off-page issue by ID without a broad issue page", async () => {
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockResolvedValue({ id: "issue-1", title: "Off-page running issue" });
+    api.issues.mockImplementation(async (_companyId: string, params?: { ids?: string }) => params?.ids ? [{ id: "issue-1", title: "Off-page running issue" }] : []);
     api.agents.mockResolvedValue([{ id: "agent-1", name: "Worker A", status: "running" }]);
     await mount([], [{ id: "run-1", agentId: "agent-1", issueId: "issue-1", status: "running" }]);
     // The visible agent is supplied by the agent roster, not the issue page.
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
-    expect(api.issue).toHaveBeenCalledWith("issue-1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(contextIdCalls()).toEqual(["issue-1"]);
     await flush();
     expect(host?.textContent).toContain("Off-page running issue");
   });
-  it("bounds live-run issue lookups to the four agents visible in the pulse", async () => {
+  it("bounds live-run issue lookups to the four agents visible in the pulse in one request", async () => {
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockImplementation(async (id: string) => ({ id, title: id }));
+    api.issues.mockImplementation(contextIssues);
     api.agents.mockResolvedValue(Array.from({ length: 6 }, (_, index) => ({ id: `agent-${index}`, name: `Worker ${index}`, status: "running" })));
     await mount([], Array.from({ length: 6 }, (_, index) => ({ id: `run-${index}`, agentId: `agent-${index}`, issueId: `issue-${index}`, status: "running" })));
-    expect(api.issue).toHaveBeenCalledTimes(4);
-    expect(api.issue.mock.calls.map(([id]) => id)).toEqual(["issue-0", "issue-1", "issue-2", "issue-3"]);
+    expect(contextIdCalls()).toEqual(["issue-0,issue-1,issue-2,issue-3"]);
+    expect(api.issue).not.toHaveBeenCalled();
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
+  });
+  it("keeps one context request when a refetch only reorders the pulse", async () => {
+    api.attention.mockResolvedValue({ items: [], nextCursor: null });
+    api.issues.mockImplementation(contextIssues);
+    // Worker B scores higher while in error, so the pulse reads B, A; recovery flips it to A, B.
+    api.agents.mockResolvedValue([{ id: "agent-a", name: "Worker A", status: "running" }, { id: "agent-b", name: "Worker B", status: "error" }]);
+    const runs = [{ id: "run-a", agentId: "agent-a", issueId: "issue-a", status: "running" }, { id: "run-b", agentId: "agent-b", issueId: "issue-b", status: "running" }];
+    const client = await mount([], runs);
+    expect(host?.textContent?.indexOf("Worker B")).toBeLessThan(host?.textContent?.indexOf("Worker A") ?? -1);
+    expect(contextIdCalls()).toEqual(["issue-a,issue-b"]);
+    api.agents.mockResolvedValue([{ id: "agent-a", name: "Worker A", status: "running" }, { id: "agent-b", name: "Worker B", status: "running" }]);
+    await act(async () => { await client.invalidateQueries({ queryKey: ["agents"] }); await client.invalidateQueries({ queryKey: ["live-runs"] }); });
+    await flush();
+    expect(host?.textContent?.indexOf("Worker A")).toBeLessThan(host?.textContent?.indexOf("Worker B") ?? -1);
+    expect(contextIdCalls()).toEqual(["issue-a,issue-b"]);
   });
   it("aborts the bounded issue-ID request when the dashboard unmounts", async () => {
     let issueSignal: AbortSignal | undefined;
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
     api.agents.mockResolvedValue([{ id: "agent-1", name: "Worker A", status: "running" }]);
-    api.issue.mockImplementation((_id: string, options?: { signal?: AbortSignal }) => {
+    api.issues.mockImplementation((_companyId: string, params?: { ids?: string }, options?: { signal?: AbortSignal }) => {
+      if (!params?.ids) return Promise.resolve([]);
       issueSignal = options?.signal;
       return new Promise(() => {});
     });
@@ -420,19 +440,19 @@ describe("Board dashboard rendered attention continuation", () => {
   });
   it("bounds activity context to four displayed events and deduplicates a pulse issue", async () => {
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockImplementation(async (id: string) => ({ id, title: id }));
+    api.issues.mockImplementation(contextIssues);
     api.agents.mockResolvedValue([{ id: "agent-1", name: "Worker A", status: "running" }]);
     const activity = Array.from({ length: 6 }, (_, index) => ({ id: `event-${index}`, action: "issue.updated", entityType: "issue", entityId: `issue-${index}`, actorType: "system", actorId: "system", createdAt: new Date().toISOString(), details: {} }));
     await mount(activity, [{ id: "run-1", agentId: "agent-1", issueId: "issue-0", status: "running" }]);
-    expect(api.issue.mock.calls.map(([id]) => id)).toEqual(["issue-0", "issue-1", "issue-2", "issue-3"]);
+    expect(contextIdCalls().at(-1)).toBe("issue-0,issue-1,issue-2,issue-3");
+    expect(api.issue).not.toHaveBeenCalled();
     expect(api.issues.mock.calls.some(([, params]) => params?.status === "backlog,todo,in_progress,in_review,blocked")).toBe(false);
   });
   it("aborts an in-flight activity issue context request on unmount", async () => {
     let issueSignal: AbortSignal | undefined;
     api.attention.mockResolvedValue({ items: [], nextCursor: null });
-    api.issues.mockResolvedValue([]);
-    api.issue.mockImplementation((_id: string, options?: { signal?: AbortSignal }) => {
+    api.issues.mockImplementation((_companyId: string, params?: { ids?: string }, options?: { signal?: AbortSignal }) => {
+      if (!params?.ids) return Promise.resolve([]);
       issueSignal = options?.signal;
       return new Promise(() => {});
     });

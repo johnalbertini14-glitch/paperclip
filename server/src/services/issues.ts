@@ -1824,6 +1824,8 @@ export interface IssueFilters {
   touchedByUserId?: string;
   inboxArchivedByUserId?: string;
   unreadForUserId?: string;
+  /** Exact issue ids (route caps at 50); bounds the read to a primary-key lookup. */
+  ids?: string[];
   projectId?: string;
   projectIds?: string[];
   workspaceId?: string;
@@ -2855,7 +2857,19 @@ function touchedByUserCondition(
   companyId: string,
   userId: string,
   activityRollup?: IssueActivityRollup,
+  touchedActivityIssueIds?: string[],
 ) {
+  // touchedActivityIssueIds (userTouchedActivityIssueIds) already includes the
+  // issues the user commented on, so it replaces both EXISTS probes.
+  if (touchedActivityIssueIds) {
+    return sql<boolean>`
+      (
+        ${issues.createdByUserId} = ${userId}
+        OR ${issues.assigneeUserId} = ${userId}
+        OR ${issues.id}::text = ANY(${textArrayLiteral(touchedActivityIssueIds)}::text[])
+      )
+    `;
+  }
   const touchedByActivity = activityRollup
     ? sql`COALESCE(${activityRollup.touched}, false)`
     : sql`EXISTS (
@@ -2884,6 +2898,288 @@ function touchedByUserCondition(
   `;
 }
 
+// The user-touched activity set has no actor index on activity_log, so the
+// EXISTS above seq-scans the company's activity (S160 on production: 59k
+// buffers, 2.0 s of every 6.2 s sidebar badge count). activity_log is append
+// only apart from agent/company deletion, so keep the touched issue ids per
+// user and on later calls read only rows newer than the last scan (minus an
+// overlap for rows committed late) through activity_log_company_created_idx.
+// A full rescan every TOUCHED_ACTIVITY_FULL_RESCAN_MS bounds staleness from
+// deletions. The user's own comments are kept in the same set the same way
+// (G24): the author probe read 10.3k buffers per count on production because
+// most issue_comments heap pages are not all-visible; created_at bounds the
+// incremental read to ~0.3k. Comment hard deletes (removeComment, agent deletion,
+// queued-comment cancel) are covered by the same rescan. The same comment rows
+// also give the user's newest own-comment time per issue (G25), so the unread
+// check reads it from one bound jsonb instead of a per-row MAX probe (6.6k
+// buffers over ~2k rows on production). Times are UTC microsecond text, so
+// string order is time order and nothing is truncated to JS milliseconds.
+const TOUCHED_ACTIVITY_OVERLAP_MS = 10 * 60 * 1000;
+const TOUCHED_ACTIVITY_FULL_RESCAN_MS = 10 * 60 * 1000;
+type TouchedActivityEntry = {
+  ids: Set<string>;
+  myLastCommentAt: Map<string, string>;
+  scannedThrough: Date | null;
+  fullScanAt: number;
+};
+type TouchedActivityState = { ids: string[]; myLastCommentAt: Record<string, string> };
+const touchedActivityCache = new WeakMap<object, Map<string, TouchedActivityEntry>>();
+const touchedActivityInFlight = new WeakMap<object, Map<string, Promise<TouchedActivityState>>>();
+
+// One bound parameter instead of one per id (drizzle spreads JS arrays).
+function textArrayLiteral(values: string[]) {
+  return `{${values.map((value) => `"${value.replace(/[\\"]/g, "\\$&")}"`).join(",")}}`;
+}
+
+async function scanTouchedActivity(dbOrTx: any, companyId: string, userId: string, since: Date | null) {
+  const rows: Array<{ entityId: string; createdAt: Date | string }> = await dbOrTx
+    .select({ entityId: activityLog.entityId, createdAt: activityLog.createdAt })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.actorType, "user"),
+        eq(activityLog.actorId, userId),
+        sql`${activityLog.action} IN (${userParticipationActivityActionList()})`,
+        since ? gte(activityLog.createdAt, since) : undefined,
+      ),
+    );
+  return rows;
+}
+
+async function scanTouchedComments(dbOrTx: any, companyId: string, userId: string, since: Date | null) {
+  const rows: Array<{ issueId: string; createdAt: string }> = await dbOrTx
+    .select({
+      issueId: issueComments.issueId,
+      createdAt: sql<string>`to_char(${issueComments.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00"')`,
+    })
+    .from(issueComments)
+    .where(
+      and(
+        eq(issueComments.companyId, companyId),
+        eq(issueComments.authorUserId, userId),
+        since ? gte(issueComments.createdAt, since) : undefined,
+      ),
+    );
+  return rows;
+}
+
+async function userTouchedActivityIssueIds(dbOrTx: any, companyId: string, userId: string): Promise<string[]> {
+  return (await userTouchedActivityState(dbOrTx, companyId, userId)).ids;
+}
+
+async function userTouchedActivityState(
+  dbOrTx: any,
+  companyId: string,
+  userId: string,
+): Promise<TouchedActivityState> {
+  let inFlight = touchedActivityInFlight.get(dbOrTx);
+  if (!inFlight) touchedActivityInFlight.set(dbOrTx, (inFlight = new Map()));
+  const key = `${companyId}:${userId}`;
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const promise = (async () => {
+    let byKey = touchedActivityCache.get(dbOrTx);
+    if (!byKey) touchedActivityCache.set(dbOrTx, (byKey = new Map()));
+    const now = Date.now();
+    const cached = byKey.get(key);
+    const incremental = cached && now - cached.fullScanAt < TOUCHED_ACTIVITY_FULL_RESCAN_MS;
+    const since = incremental && cached.scannedThrough
+      ? new Date(cached.scannedThrough.getTime() - TOUCHED_ACTIVITY_OVERLAP_MS)
+      : null;
+    const scanStartedAt = new Date(now);
+    const [rows, commentRows] = await Promise.all([
+      scanTouchedActivity(dbOrTx, companyId, userId, incremental ? since : null),
+      scanTouchedComments(dbOrTx, companyId, userId, incremental ? since : null),
+    ]);
+    const entry: TouchedActivityEntry = incremental
+      ? { ...cached }
+      : { ids: new Set(), myLastCommentAt: new Map(), scannedThrough: null, fullScanAt: now };
+    for (const row of rows) entry.ids.add(row.entityId);
+    for (const row of commentRows) {
+      entry.ids.add(row.issueId);
+      const prev = entry.myLastCommentAt.get(row.issueId);
+      if (prev === undefined || row.createdAt > prev) entry.myLastCommentAt.set(row.issueId, row.createdAt);
+    }
+    // created_at is the inserting transaction's start time; the overlap covers
+    // transactions that commit after this scan with an earlier timestamp.
+    entry.scannedThrough = scanStartedAt;
+    byKey.set(key, entry);
+    return { ids: [...entry.ids], myLastCommentAt: Object.fromEntries(entry.myLastCommentAt) };
+  })();
+  inFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+// An archived issue comes back to the inbox after a status change to
+// in_review/blocked/done newer than the archive. The count's EXISTS probe read
+// every activity row of each archived issue through activity_log_entity_type_id_idx
+// (S163 on production: 89 loops, 5.8k buffers, ~0.18 s of a 0.71 s badge count).
+// Keep, per user, the newest such change per archived issue (done and not-done
+// separately, because the done case also depends on completed_at), read newly
+// archived issues in full and later activity incrementally through
+// activity_log_company_created_idx, with the same overlap and rescan bound as
+// the touched set (G26).
+type ArchiveResurfaceTimes = { n?: string; d?: string };
+type ArchiveResurfaceEntry = {
+  covered: Set<string>;
+  times: Map<string, ArchiveResurfaceTimes>;
+  scannedThrough: Date | null;
+  fullScanAt: number;
+};
+const archiveResurfaceCache = new WeakMap<object, Map<string, ArchiveResurfaceEntry>>();
+const archiveResurfaceInFlight = new WeakMap<object, Map<string, Promise<Record<string, ArchiveResurfaceTimes>>>>();
+
+async function scanArchiveResurface(
+  dbOrTx: any,
+  companyId: string,
+  scope: { issueIds: string[] } | { since: Date },
+) {
+  const rows: Array<{ issueId: string; done: boolean; createdAt: string }> = await dbOrTx
+    .select({
+      issueId: activityLog.entityId,
+      done: sql<boolean>`(${activityLog.details}->>'status' = 'done')`,
+      createdAt: sql<string>`to_char(max(${activityLog.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00"')`,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        "issueIds" in scope
+          ? sql`${activityLog.entityId} = ANY(${textArrayLiteral(scope.issueIds)}::text[])`
+          : gte(activityLog.createdAt, scope.since),
+        eq(activityLog.action, "issue.updated"),
+        sql`${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')`,
+        sql`${activityLog.details}->'_previous'->>'status' IS DISTINCT FROM ${activityLog.details}->>'status'`,
+      ),
+    )
+    .groupBy(activityLog.entityId, sql`(${activityLog.details}->>'status' = 'done')`);
+  return rows;
+}
+
+async function userArchiveResurfaceTimes(
+  dbOrTx: any,
+  companyId: string,
+  userId: string,
+): Promise<Record<string, ArchiveResurfaceTimes>> {
+  let inFlight = archiveResurfaceInFlight.get(dbOrTx);
+  if (!inFlight) archiveResurfaceInFlight.set(dbOrTx, (inFlight = new Map()));
+  const key = `${companyId}:${userId}`;
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const promise = (async () => {
+    let byKey = archiveResurfaceCache.get(dbOrTx);
+    if (!byKey) archiveResurfaceCache.set(dbOrTx, (byKey = new Map()));
+    const now = Date.now();
+    const cached = byKey.get(key);
+    const incremental = cached && now - cached.fullScanAt < TOUCHED_ACTIVITY_FULL_RESCAN_MS;
+    const entry: ArchiveResurfaceEntry = incremental
+      ? { ...cached }
+      : { covered: new Set(), times: new Map(), scannedThrough: null, fullScanAt: now };
+    const scanStartedAt = new Date(now);
+    const archived: Array<{ issueId: string }> = await dbOrTx
+      .select({ issueId: issueInboxArchives.issueId })
+      .from(issueInboxArchives)
+      .where(and(eq(issueInboxArchives.companyId, companyId), eq(issueInboxArchives.userId, userId)));
+    const missing = [...new Set(archived.map((row) => row.issueId))].filter((id) => !entry.covered.has(id));
+    const merge = (rows: Array<{ issueId: string; done: boolean; createdAt: string }>) => {
+      for (const row of rows) {
+        if (!entry.covered.has(row.issueId)) continue;
+        const times = entry.times.get(row.issueId) ?? {};
+        const field = row.done ? "d" : "n";
+        if (times[field] === undefined || row.createdAt > times[field]!) times[field] = row.createdAt;
+        entry.times.set(row.issueId, times);
+      }
+    };
+    const since = incremental && cached.scannedThrough
+      ? new Date(cached.scannedThrough.getTime() - TOUCHED_ACTIVITY_OVERLAP_MS)
+      : null;
+    const [recentRows, missingRows] = await Promise.all([
+      since ? scanArchiveResurface(dbOrTx, companyId, { since }) : [],
+      missing.length ? scanArchiveResurface(dbOrTx, companyId, { issueIds: missing }) : [],
+    ]);
+    merge(recentRows);
+    for (const id of missing) entry.covered.add(id);
+    merge(missingRows);
+    entry.scannedThrough = scanStartedAt;
+    byKey.set(key, entry);
+    return Object.fromEntries(entry.times);
+  })();
+  inFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+// The unread check probes each touched issue's newest comment not written by
+// the user (S164 on production: 1965 loops, 8.3k of 18.8k buffers, ~0.18 s of
+// a 0.6 s badge count, mostly heap fetches for the author check). Keep, per
+// user, the newest such comment time per issue for comments created before a
+// cutoff (the scan start minus the touched overlap), and probe only comments at
+// or after the cutoff, which for most issues is an index range with no rows.
+// The cached part is a full read refreshed every TOUCHED_ACTIVITY_FULL_RESCAN_MS,
+// so there is no incremental read per count; comment hard deletes stay stale
+// until the rescan, the same bound as G24 (G27).
+type OtherCommentTimes = { before: Date; times: Record<string, string> };
+type OtherCommentEntry = OtherCommentTimes & { fullScanAt: number };
+const otherCommentCache = new WeakMap<object, Map<string, OtherCommentEntry>>();
+const otherCommentInFlight = new WeakMap<object, Map<string, Promise<OtherCommentTimes>>>();
+
+async function userNewestOtherCommentTimes(
+  dbOrTx: any,
+  companyId: string,
+  userId: string,
+): Promise<OtherCommentTimes> {
+  let byKey = otherCommentCache.get(dbOrTx);
+  if (!byKey) otherCommentCache.set(dbOrTx, (byKey = new Map()));
+  const key = `${companyId}:${userId}`;
+  const now = Date.now();
+  const cached = byKey.get(key);
+  if (cached && now - cached.fullScanAt < TOUCHED_ACTIVITY_FULL_RESCAN_MS) return cached;
+  let inFlight = otherCommentInFlight.get(dbOrTx);
+  if (!inFlight) otherCommentInFlight.set(dbOrTx, (inFlight = new Map()));
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const promise = (async () => {
+    const before = new Date(now - TOUCHED_ACTIVITY_OVERLAP_MS);
+    const rows: Array<{ issueId: string; createdAt: string }> = await dbOrTx
+      .select({
+        issueId: issueComments.issueId,
+        createdAt: sql<string>`to_char(max(${issueComments.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00"')`,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          lt(issueComments.createdAt, before),
+          or(isNull(issueComments.authorUserId), ne(issueComments.authorUserId, userId)),
+        ),
+      )
+      .groupBy(issueComments.issueId);
+    const entry: OtherCommentEntry = {
+      before,
+      times: Object.fromEntries(rows.map((row) => [row.issueId, row.createdAt])),
+      fullScanAt: now,
+    };
+    byKey.set(key, entry);
+    return entry;
+  })();
+  inFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 function participatedByAgentCondition(companyId: string, agentId: string) {
   return sql<boolean>`
     (
@@ -2908,7 +3204,10 @@ function participatedByAgentCondition(companyId: string, agentId: string) {
   `;
 }
 
-function myLastCommentAtExpr(companyId: string, userId: string) {
+function myLastCommentAtExpr(companyId: string, userId: string, myLastCommentAt?: Record<string, string>) {
+  if (myLastCommentAt) {
+    return sql<Date | null>`((${JSON.stringify(myLastCommentAt)}::jsonb ->> ${issues.id}::text)::timestamptz)`;
+  }
   return sql<Date | null>`
     (
       SELECT MAX(${issueComments.createdAt})
@@ -2932,8 +3231,8 @@ function myLastReadAtExpr(companyId: string, userId: string) {
   `;
 }
 
-function myLastTouchAtExpr(companyId: string, userId: string) {
-  const myLastCommentAt = myLastCommentAtExpr(companyId, userId);
+function myLastTouchAtExpr(companyId: string, userId: string, cachedMyLastCommentAt?: Record<string, string>) {
+  const myLastCommentAt = myLastCommentAtExpr(companyId, userId, cachedMyLastCommentAt);
   const myLastReadAt = myLastReadAtExpr(companyId, userId);
   return sql<Date | null>`
     GREATEST(
@@ -3144,11 +3443,15 @@ function issueCanonicalLastActivityAtExpr(
   `;
 }
 
-function unreadForUserCondition(companyId: string, userId: string) {
-  const touchedCondition = touchedByUserCondition(companyId, userId);
-  const myLastTouchAt = myLastTouchAtExpr(companyId, userId);
-  return sql<boolean>`
-    CASE WHEN ${touchedCondition} THEN COALESCE((
+function unreadForUserCondition(
+  companyId: string,
+  userId: string,
+  touchedState?: TouchedActivityState,
+  otherComments?: OtherCommentTimes,
+) {
+  const touchedCondition = touchedByUserCondition(companyId, userId, undefined, touchedState?.ids);
+  const myLastTouchAt = myLastTouchAtExpr(companyId, userId, touchedState?.myLastCommentAt);
+  const newestOtherComment = (since?: Date) => sql`(
         -- Same as EXISTS(other-author comment newer than my last touch), but
         -- probes each issue's newest comments by index instead of hashing
         -- every company comment and evaluating my last touch per pair. CASE
@@ -3161,13 +3464,54 @@ function unreadForUserCondition(companyId: string, userId: string) {
             ${issueComments.authorUserId} IS NULL
             OR ${issueComments.authorUserId} <> ${userId}
           )
+          ${since ? sql`AND ${issueComments.createdAt} >= ${since.toISOString()}::timestamptz` : sql``}
         ORDER BY ${issueComments.createdAt} DESC
         LIMIT 1
-      ) > ${myLastTouchAt}, false) ELSE false END
+      )`;
+  if (otherComments) {
+    return sql<boolean>`
+    CASE WHEN ${touchedCondition} THEN (
+      COALESCE(((${JSON.stringify(otherComments.times)}::jsonb ->> ${issues.id}::text)::timestamptz) > ${myLastTouchAt}, false)
+      OR COALESCE(${newestOtherComment(otherComments.before)} > ${myLastTouchAt}, false)
+    ) ELSE false END
+  `;
+  }
+  return sql<boolean>`
+    CASE WHEN ${touchedCondition} THEN COALESCE(${newestOtherComment()} > ${myLastTouchAt}, false) ELSE false END
   `;
 }
 
-function inboxVisibleForUserCondition(companyId: string, userId: string) {
+function inboxVisibleForUserCondition(
+  companyId: string,
+  userId: string,
+  resurfaceTimes?: Record<string, ArchiveResurfaceTimes>,
+) {
+  const statusChangedSinceArchive = resurfaceTimes
+    ? sql<boolean>`COALESCE(
+            ((${JSON.stringify(resurfaceTimes)}::jsonb -> ${issues.id}::text ->> 'n')::timestamptz) > ${issueInboxArchives.archivedAt}
+            OR (
+              ((${JSON.stringify(resurfaceTimes)}::jsonb -> ${issues.id}::text ->> 'd')::timestamptz) > ${issueInboxArchives.archivedAt}
+              AND NOT (${issues.completedAt} IS NOT NULL AND ${issueInboxArchives.archivedAt} >= ${issues.completedAt})
+            ),
+            false
+          )`
+    : sql<boolean>`EXISTS (
+            SELECT 1
+            FROM ${activityLog}
+            WHERE ${activityLog.companyId} = ${companyId}
+              AND ${activityLog.entityType} = 'issue'
+              AND ${activityLog.entityId} = ${issues.id}::text
+              AND ${activityLog.action} = 'issue.updated'
+              AND ${activityLog.createdAt} > ${issueInboxArchives.archivedAt}
+              AND ${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')
+              AND ${activityLog.details}->'_previous'->>'status'
+                IS DISTINCT FROM ${activityLog.details}->>'status'
+              AND NOT (
+                ${activityLog.details}->>'status' = 'done'
+                AND ${issues.completedAt} IS NOT NULL
+                AND ${issueInboxArchives.archivedAt} >= ${issues.completedAt}
+              )
+          )`;
   return sql<boolean>`
     NOT EXISTS (
       SELECT 1
@@ -3188,23 +3532,7 @@ function inboxVisibleForUserCondition(companyId: string, userId: string) {
               )
               AND ${issueThreadInteractions.createdAt} > ${issueInboxArchives.archivedAt}
           )
-          OR EXISTS (
-            SELECT 1
-            FROM ${activityLog}
-            WHERE ${activityLog.companyId} = ${companyId}
-              AND ${activityLog.entityType} = 'issue'
-              AND ${activityLog.entityId} = ${issues.id}::text
-              AND ${activityLog.action} = 'issue.updated'
-              AND ${activityLog.createdAt} > ${issueInboxArchives.archivedAt}
-              AND ${activityLog.details}->>'status' IN ('in_review', 'blocked', 'done')
-              AND ${activityLog.details}->'_previous'->>'status'
-                IS DISTINCT FROM ${activityLog.details}->>'status'
-              AND NOT (
-                ${activityLog.details}->>'status' = 'done'
-                AND ${issues.completedAt} IS NOT NULL
-                AND ${issueInboxArchives.archivedAt} >= ${issues.completedAt}
-              )
-          )
+          OR ${statusChangedSinceArchive}
           OR EXISTS (
             SELECT 1
             FROM ${issueComments}
@@ -3247,7 +3575,8 @@ function shouldIncludePluginOperationIssues(filters: IssueFilters | undefined) {
     filters?.originKind ||
     filters?.originKindPrefix ||
     filters?.originId ||
-    filters?.projectId,
+    filters?.projectId ||
+    filters?.ids?.length,
   );
 }
 
@@ -6627,6 +6956,8 @@ async function blockedInboxIssueConditions(
     conditions.push(unreadForUserCondition(companyId, unreadForUserId));
   if (filters?.projectId)
     conditions.push(eq(issues.projectId, filters.projectId));
+  if (filters?.ids?.length)
+    conditions.push(inArray(issues.id, filters.ids));
   if (filters?.projectIds?.length)
     conditions.push(inArray(issues.projectId, filters.projectIds));
   if (filters?.workspaceId) {
@@ -8432,7 +8763,8 @@ export function issueService(db: Db) {
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
       ];
-      if (!filters?.q?.trim()) {
+      // Exact-id reads stand in for per-id detail GETs, so skip the browse exclusions.
+      if (!filters?.q?.trim() && !filters?.ids?.length) {
         conditions.push(isNull(issues.conversationAgentId));
         if (!filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
           conditions.push(nonIdleSlackIssueCondition());
@@ -8539,6 +8871,8 @@ export function issueService(db: Db) {
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
+      if (filters?.ids?.length)
+        conditions.push(inArray(issues.id, filters.ids));
       if (filters?.projectIds?.length)
         conditions.push(inArray(issues.projectId, filters.projectIds));
       if (filters?.workspaceId) {
@@ -8841,7 +9175,8 @@ export function issueService(db: Db) {
       }
       const lowTrustCondition = lowTrustBoundaryIssueCondition(companyId, filters?.lowTrustBoundary);
       if (lowTrustCondition) conditions.push(lowTrustCondition);
-      if (!filters?.q?.trim()) {
+      // Exact-id reads stand in for per-id detail GETs, so skip the browse exclusions.
+      if (!filters?.q?.trim() && !filters?.ids?.length) {
         conditions.push(isNull(issues.conversationAgentId));
         if (!filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
           conditions.push(nonIdleSlackIssueCondition());
@@ -8876,11 +9211,29 @@ export function issueService(db: Db) {
       // unreadForUserCondition already requires touchedByUserCondition for the
       // same user; repeating it scans activity_log a second time.
       if (filters?.touchedByUserId && filters.touchedByUserId !== filters.unreadForUserId)
-        conditions.push(touchedByUserCondition(companyId, filters.touchedByUserId));
-      if (filters?.inboxArchivedByUserId) conditions.push(inboxVisibleForUserCondition(companyId, filters.inboxArchivedByUserId));
-      if (filters?.unreadForUserId) conditions.push(unreadForUserCondition(companyId, filters.unreadForUserId));
+        conditions.push(touchedByUserCondition(
+          companyId,
+          filters.touchedByUserId,
+          undefined,
+          await userTouchedActivityIssueIds(db, companyId, filters.touchedByUserId),
+        ));
+      if (filters?.inboxArchivedByUserId)
+        conditions.push(inboxVisibleForUserCondition(
+          companyId,
+          filters.inboxArchivedByUserId,
+          await userArchiveResurfaceTimes(db, companyId, filters.inboxArchivedByUserId),
+        ));
+      if (filters?.unreadForUserId)
+        conditions.push(unreadForUserCondition(
+          companyId,
+          filters.unreadForUserId,
+          await userTouchedActivityState(db, companyId, filters.unreadForUserId),
+          await userNewestOtherCommentTimes(db, companyId, filters.unreadForUserId),
+        ));
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
+      if (filters?.ids?.length)
+        conditions.push(inArray(issues.id, filters.ids));
       if (filters?.projectIds?.length)
         conditions.push(inArray(issues.projectId, filters.projectIds));
       if (filters?.workspaceId) {

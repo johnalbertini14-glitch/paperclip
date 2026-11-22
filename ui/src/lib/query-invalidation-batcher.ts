@@ -27,6 +27,19 @@ export interface InvalidationBatcher {
 
 export const DEFAULT_INVALIDATION_INTERVAL_MS = 300;
 
+/**
+ * Minimum spacing between flushes of one invalidation key. Company-wide
+ * aggregates (sidebar badges, dashboard) cost seconds per refetch, and with a
+ * fleet running every run/activity event invalidates them, so a 300 ms window
+ * still re-ran them back to back for as long as a tab stayed open (S160: 54
+ * badge counts at ~6 s each in 15 cold loads). Held keys flush once the spacing
+ * has elapsed; explicit `flush()` ignores it.
+ */
+export interface InvalidationThrottle {
+  queryKeyPrefix: readonly unknown[];
+  minIntervalMs: number;
+}
+
 type Deferred = { promise: Promise<void>; resolve: () => void };
 
 function createDeferred(): Deferred {
@@ -37,49 +50,78 @@ function createDeferred(): Deferred {
   return { promise, resolve };
 }
 
+function throttleFor(
+  filters: InvalidateQueryFilters,
+  throttles: readonly InvalidationThrottle[],
+): InvalidationThrottle | undefined {
+  const key = filters.queryKey;
+  if (!key || typeof filters.predicate === "function") return undefined;
+  return throttles.find((throttle) =>
+    throttle.queryKeyPrefix.length <= key.length
+    && throttle.queryKeyPrefix.every((part, index) => part === key[index]));
+}
+
 export function createInvalidationBatcher(
   queryClient: Pick<QueryClient, "invalidateQueries">,
   intervalMs: number = DEFAULT_INVALIDATION_INTERVAL_MS,
+  throttles: readonly InvalidationThrottle[] = [],
 ): InvalidationBatcher {
   // Keyed by a stable serialization of the filters so repeated invalidations of
-  // the same key (the common case) collapse to one entry.
-  const pending = new Map<string, InvalidateQueryFilters>();
+  // the same key (the common case) collapse to one entry. Each entry resolves
+  // its callers once that entry has actually been flushed.
+  const pending = new Map<string, { filters: InvalidateQueryFilters; deferred: Deferred }>();
+  const lastFlushedAt = new Map<string, number>();
   let timer: ReturnType<typeof setTimeout> | null = null;
-  // Resolves when the currently-buffered window has been flushed. `schedule`
-  // hands this back so callers that await it observe the real invalidation.
-  let windowDeferred: Deferred | null = null;
+  let timerDueAt = 0;
 
-  const flush = async (): Promise<void> => {
+  const arm = (delayMs: number) => {
+    const dueAt = Date.now() + delayMs;
+    if (timer !== null && timerDueAt <= dueAt) return;
+    if (timer !== null) clearTimeout(timer);
+    timerDueAt = dueAt;
+    timer = setTimeout(() => void run(false), delayMs);
+  };
+
+  const run = async (force: boolean): Promise<void> => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    const deferred = windowDeferred;
-    windowDeferred = null;
-    if (pending.size === 0) {
-      deferred?.resolve();
-      return;
+    const now = Date.now();
+    const due: Array<{ filters: InvalidateQueryFilters; deferred: Deferred }> = [];
+    let nextHeldAt = Infinity;
+    for (const [key, entry] of pending) {
+      const throttle = force ? undefined : throttleFor(entry.filters, throttles);
+      const readyAt = throttle ? (lastFlushedAt.get(key) ?? -Infinity) + throttle.minIntervalMs : now;
+      if (readyAt > now) {
+        nextHeldAt = Math.min(nextHeldAt, readyAt);
+        continue;
+      }
+      pending.delete(key);
+      lastFlushedAt.set(key, now);
+      due.push(entry);
     }
-    const filtersList = [...pending.values()];
-    pending.clear();
+    if (nextHeldAt !== Infinity) arm(Math.max(intervalMs, nextHeldAt - now));
     try {
-      await Promise.all(filtersList.map((filters) => queryClient.invalidateQueries(
+      await Promise.all(due.map(({ filters }) => queryClient.invalidateQueries(
         getPageVisibility().visible ? filters : { ...filters, refetchType: "none" },
       )));
     } finally {
-      deferred?.resolve();
+      for (const { deferred } of due) deferred.resolve();
     }
   };
 
   const schedule = (filters: InvalidateQueryFilters): Promise<void> => {
-    pending.set(serializeFilters(filters), filters);
-    if (windowDeferred === null) {
-      windowDeferred = createDeferred();
+    const key = serializeFilters(filters);
+    let entry = pending.get(key);
+    if (!entry) {
+      entry = { filters, deferred: createDeferred() };
+      pending.set(key, entry);
+    } else {
+      entry.filters = filters;
     }
-    if (timer === null) {
-      timer = setTimeout(() => void flush(), intervalMs);
-    }
-    return windowDeferred.promise;
+    arm(intervalMs);
+    return entry.deferred.promise;
   };
 
   const dispose = () => {
@@ -87,13 +129,12 @@ export function createInvalidationBatcher(
       clearTimeout(timer);
       timer = null;
     }
-    pending.clear();
     // Release any awaiters so they don't hang forever after teardown.
-    windowDeferred?.resolve();
-    windowDeferred = null;
+    for (const { deferred } of pending.values()) deferred.resolve();
+    pending.clear();
   };
 
-  return { schedule, flush, dispose };
+  return { schedule, flush: () => run(true), dispose };
 }
 
 let uniqueFilterCounter = 0;

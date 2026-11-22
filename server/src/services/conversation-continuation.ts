@@ -32,9 +32,12 @@ function conversationRunPredicate() {
   return or(
     inArray(sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`, [...CONVERSATION_ADAPTER_TYPES]),
     sql`${heartbeatRuns.resultJson}->>'conversationContinuation' = ${CONVERSATION_CONTINUATION_POLICY}`,
-    sql`(${heartbeatRuns.companyId}, ${heartbeatRuns.id}) in (
-      select ${heartbeatRunEvents.companyId}, ${heartbeatRunEvents.runId} from ${heartbeatRunEvents}
-      where ${heartbeatRunEvents.eventType} = 'adapter.invoke'
+    // Correlated: an uncorrelated IN under OR hashes every adapter.invoke event in the database.
+    sql`exists (
+      select 1 from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+        and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and ${heartbeatRunEvents.eventType} = 'adapter.invoke'
         and ${inArray(sql`${heartbeatRunEvents.payload}->>'adapterType'`, [...CONVERSATION_ADAPTER_TYPES])}
     )`,
   );

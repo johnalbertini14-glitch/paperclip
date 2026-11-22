@@ -1153,4 +1153,38 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
       liveDescendantCount: 1,
     });
   });
+
+  it("returns exactly the requested ids in one read, matching per-id detail GETs (G21)", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const plain = randomUUID();
+    const conversation = randomUUID();
+    const foreign = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Exact ids", issuePrefix: uniqueIssuePrefix() },
+      { id: otherCompanyId, name: "Other", issuePrefix: uniqueIssuePrefix() },
+    ]);
+    await seedCloudTenantMember(companyId);
+    await db.insert(agents).values({ id: agentId, companyId, name: "Conversation agent", role: "engineer", status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values([
+      ...Array.from({ length: 5 }, (_, i) => ({ companyId, title: `Unrequested ${i}`, status: "todo" as const })),
+      { id: plain, companyId, title: "Plain", status: "in_progress" as const },
+      { id: conversation, companyId, title: "Conversation", status: "todo" as const, assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "cloud-user-1", conversationState: "active" as const },
+      { id: foreign, companyId: otherCompanyId, title: "Foreign", status: "todo" as const },
+    ]);
+    const app = createApp(companyId);
+    const base = `/api/companies/${companyId}/issues`;
+    // The default browse list hides conversation issues; a per-id GET does not.
+    expect((await request(app).get(base).expect(200)).body.map((row: { id: string }) => row.id)).not.toContain(conversation);
+    const rows = (await request(app).get(`${base}?ids=${[conversation, plain, foreign].join(",")}&limit=3`).expect(200)).body as Array<{ id: string; title: string; status: string }>;
+    expect(rows.map((row) => row.id).sort()).toEqual([plain, conversation].sort());
+    for (const row of rows) {
+      const detail = (await request(app).get(`/api/issues/${row.id}`).expect(200)).body;
+      expect({ id: row.id, title: row.title, status: row.status }).toEqual({ id: detail.id, title: detail.title, status: detail.status });
+    }
+    expect((await request(app).get(`${base}/count?ids=${plain},${conversation}`).expect(200)).body.count).toBe(2);
+    await request(app).get(`${base}?ids=not-a-uuid`).expect(400);
+    await request(app).get(`${base}?ids=${Array.from({ length: 51 }, () => randomUUID()).join(",")}`).expect(400);
+  });
 });

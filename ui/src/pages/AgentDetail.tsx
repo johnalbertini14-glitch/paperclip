@@ -157,6 +157,9 @@ const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string 
 };
 
 const RUN_LOG_PAGE_BYTES = 256_000;
+// Busy agents have tens of thousands of runs; the overview and run list only
+// need the newest ones. useAgentDetailRuns fetches a deep-linked older run by id.
+export const AGENT_DETAIL_RUN_LIST_LIMIT = 200;
 
 const REDACTED_ENV_VALUE = "***REDACTED***";
 const SECRET_ENV_KEY_RE =
@@ -760,6 +763,38 @@ function WorkspaceOperationsSection({
   );
 }
 
+export function useAgentDetailRuns({
+  companyId,
+  agentId,
+  urlRunId,
+  enabled,
+}: {
+  companyId: string | null | undefined;
+  agentId: string | null;
+  urlRunId: string | null;
+  enabled: boolean;
+}) {
+  const { data: runs } = useQuery({
+    queryKey: queryKeys.heartbeats(companyId!, agentId ?? undefined),
+    queryFn: () => heartbeatsApi.list(companyId!, agentId ?? undefined, AGENT_DETAIL_RUN_LIST_LIMIT),
+    enabled: !!companyId && !!agentId && enabled,
+  });
+  const urlRunOutsideList = !!urlRunId && !!runs && !runs.some((r) => r.id === urlRunId);
+  const { data: urlRun } = useQuery({
+    queryKey: queryKeys.runDetail(urlRunId ?? "__none__"),
+    queryFn: () => heartbeatsApi.get(urlRunId!),
+    enabled: urlRunOutsideList,
+  });
+  const runDetailRuns = useMemo(
+    () =>
+      urlRunOutsideList && urlRun?.id === urlRunId && urlRun.agentId === agentId
+        ? [...(runs ?? []), urlRun]
+        : runs ?? [],
+    [runs, urlRunOutsideList, urlRun, urlRunId, agentId],
+  );
+  return { runs, runDetailRuns };
+}
+
 export function AgentDetail() {
   const { companyPrefix, agentId, tab: urlTab, runId: urlRunId } = useParams<{
     companyPrefix?: string;
@@ -919,10 +954,11 @@ export function AgentDetail() {
     enabled: Boolean(resolvedAgentId) && needsOverviewData,
   });
 
-  const { data: heartbeats } = useQuery({
-    queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
-    queryFn: () => heartbeatsApi.list(resolvedCompanyId!, agent?.id ?? undefined),
-    enabled: !!resolvedCompanyId && !!agent?.id && shouldLoadHeartbeats,
+  const { runs: heartbeats, runDetailRuns } = useAgentDetailRuns({
+    companyId: resolvedCompanyId,
+    agentId: agent?.id ?? null,
+    urlRunId: needsRunData ? urlRunId ?? null : null,
+    enabled: shouldLoadHeartbeats,
   });
 
   const { data: allIssues } = useQuery({
@@ -1496,7 +1532,7 @@ export function AgentDetail() {
 
       {activeView === "run-detail" && (
         <RunsTab
-          runs={heartbeats ?? []}
+          runs={runDetailRuns}
           companyId={resolvedCompanyId!}
           agentId={agent.id}
           agentRouteId={canonicalAgentRef}

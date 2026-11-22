@@ -4473,12 +4473,13 @@ export function issueRoutes(
     const split = (raw: unknown) => typeof raw === "string"
       ? raw.split(",").map((value) => value.trim())
       : undefined;
+    const issueIds = split(req.query.ids);
     const projectIds = split(req.query.projectIds);
     const workspaceIds = split(req.query.workspaceIds);
     const labelIds = split(req.query.labelIds);
     const externalObjectStatuses = split(req.query.externalObjectStatuses);
     const liveOnly = parseOptionalBooleanQuery(req.query.liveOnly);
-    for (const [key, ids] of [["projectIds", projectIds], ["workspaceIds", workspaceIds], ["labelIds", labelIds]] as const) {
+    for (const [key, ids] of [["ids", issueIds], ["projectIds", projectIds], ["workspaceIds", workspaceIds], ["labelIds", labelIds]] as const) {
       if (req.query[key] !== undefined && (!ids || ids.length > 50 || ids.some((id) => !isUuidLike(id)))) {
         res.status(400).json({ error: `${key} must be a comma-separated list of up to 50 UUIDs` });
         return null;
@@ -4497,7 +4498,7 @@ export function issueRoutes(
       res.status(400).json({ error: "liveOnly must be true or false when provided" });
       return null;
     }
-    return { projectIds, workspaceIds, labelIds, externalObjectStatuses, liveOnly: liveOnly === true };
+    return { ids: issueIds, projectIds, workspaceIds, labelIds, externalObjectStatuses, liveOnly: liveOnly === true };
   }
 
   function shouldIncludeDocumentAnnotations(req: Request) {
