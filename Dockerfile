@@ -381,7 +381,7 @@ WORKDIR /app
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@0.170.0 opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
@@ -402,6 +402,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-runtime-h
 # node_modules, so the rest of /app is copied without it.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
+COPY --chown=node:node carry/external-runtime/server/dist/ops-github-auth.mjs carry/external-runtime/server/dist/ops-git-readonly.mjs carry/external-runtime/server/dist/ops-scoped-terminal-reaper.mjs /app/server/dist/
 
 # Large provider binaries first, linked so the layer does not depend on the
 # per-commit /app layer above; then the small per-commit remainder of the pack.
