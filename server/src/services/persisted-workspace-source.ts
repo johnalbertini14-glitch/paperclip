@@ -105,6 +105,9 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   explicitProjectWorkspaceId: string | null;
   workspace: SourceWorkspace;
   boundProjectWorkspace: { id: string; companyId: string; projectId: string; cwd: string | null } | null;
+  // Registered project sources are scoped project state, not Git output. A linked
+  // worktree may belong to another registered source of the same project.
+  projectSourceWorkspaces?: Array<{ id: string; companyId: string; projectId: string; cwd: string | null; repoUrl: string | null }>;
   candidateBaseCwds: string[];
   managedSourceRoot: string;
   materializeOriginalRepository?: () => Promise<string>;
@@ -139,11 +142,25 @@ export async function resolvePersistedGitWorkspaceSource(input: {
     return new Set(candidates.filter((value): value is string => value !== null));
   };
   const knownRoots = await roots();
+  // A registered project's canonical repoUrl is authoritative for its managed mirror;
+  // that mirror may use a local path as Git's transport origin.
+  const registeredRepositoryUrls = new Map<string, Set<string>>();
   if (binding?.cwd) {
     // A configured local path may be a repository subfolder or another linked
     // checkout. Resolve its Git owner as the old restore path already did.
     const localOwner = await resolveBoundLocalOwner(binding.cwd);
     if (localOwner) knownRoots.add(localOwner);
+  }
+  for (const source of input.projectSourceWorkspaces ?? []) {
+    if (source.companyId !== input.companyId || source.projectId !== workspace.projectId || !source.cwd) continue;
+    const sourceOwner = await resolveBoundLocalOwner(source.cwd);
+    if (!sourceOwner) continue;
+    knownRoots.add(sourceOwner);
+    if (source.repoUrl?.trim()) {
+      const urls = registeredRepositoryUrls.get(sourceOwner) ?? new Set<string>();
+      urls.add(source.repoUrl.trim());
+      registeredRepositoryUrls.set(sourceOwner, urls);
+    }
   }
   const existing = await canonicalDirectory(cwd);
   const sourceEntry = await fs.lstat(cwd).catch((error: NodeJS.ErrnoException) => {
@@ -163,7 +180,8 @@ export async function resolvePersistedGitWorkspaceSource(input: {
       const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: existing, repoRoot: owner, expectedBranchName: null });
       if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
       if (!inspection.valid || !await hasLinkedWorktreeStorage(existing, owner)) continue;
-      if (workspace.repoUrl && await readOrigin(owner) !== workspace.repoUrl.trim()) {
+      if (workspace.repoUrl && await readOrigin(owner) !== workspace.repoUrl.trim()
+        && !registeredRepositoryUrls.get(owner)?.has(workspace.repoUrl.trim())) {
         repositoryMismatch = true;
         continue;
       }
@@ -181,7 +199,8 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   // primary is never a fallback for a missing historical worktree.
   let failedInspection: ManagedGitInspectionDiagnostic | null = null;
   for (const candidate of knownRoots) {
-    if (workspace.repoUrl && await readOrigin(candidate) !== workspace.repoUrl.trim()) continue;
+    if (workspace.repoUrl && await readOrigin(candidate) !== workspace.repoUrl.trim()
+      && !registeredRepositoryUrls.get(candidate)?.has(workspace.repoUrl.trim())) continue;
     const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: candidate, repoRoot: candidate, expectedBranchName: null });
     if (inspection.valid) return candidate;
     if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;

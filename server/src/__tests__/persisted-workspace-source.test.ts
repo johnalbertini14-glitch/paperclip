@@ -46,6 +46,29 @@ describe("persisted Git workspace source", () => {
     expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
   });
 
+  it("accepts an existing linked worktree through its same-project registered mirror when the mirror's Git origin is local", async () => {
+    const { original, worktree, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "/paperclip/repos/revcortex-work.git"]);
+    const registeredSource = { id: "registered-source", companyId: "company", projectId: "project", cwd: original,
+      repoUrl: input.workspace.repoUrl };
+
+    const resolved = await resolvePersistedGitWorkspaceSource({ ...input, projectSourceWorkspaces: [registeredSource] });
+
+    expect(resolved).toBe(original);
+    expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
+  });
+
+  it("does not trust a registered same-project mirror with a different configured repository", async () => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "/paperclip/repos/revcortex-work.git"]);
+    const registeredSource = { id: "registered-source", companyId: "company", projectId: "project", cwd: original,
+      repoUrl: "https://example.invalid/other.git" };
+
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, projectSourceWorkspaces: [registeredSource] })).rejects.toMatchObject({
+      resultJson: { workspaceValidation: { reasonCode: "source_repository_mismatch" } },
+    });
+  });
+
   it.each(["companyId", "projectId"] as const)("rejects a foreign %s before source inspection or materialization", async field => {
     const { input } = await fixture();
     const materializeOriginalRepository = vi.fn();
@@ -116,6 +139,26 @@ describe("persisted Git workspace source", () => {
     await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
       reasonCode: "source_repository_mismatch",
     } } });
+  });
+
+  it("accepts a linked worktree under another registered source of the same project", async () => {
+    const { original, input } = await fixture();
+    const result = await resolvePersistedGitWorkspaceSource({ ...input,
+      candidateBaseCwds: [],
+      projectSourceWorkspaces: [{ id: "registered-original", companyId: "company", projectId: "project", cwd: original }],
+    });
+    expect(result).toBe(original);
+  });
+
+  it("ignores a registered source from another project or company", async () => {
+    const { original, input } = await fixture();
+    await expect(resolvePersistedGitWorkspaceSource({ ...input,
+      candidateBaseCwds: [],
+      projectSourceWorkspaces: [
+        { id: "other-project", companyId: "company", projectId: "other", cwd: original },
+        { id: "other-company", companyId: "other", projectId: "project", cwd: original },
+      ],
+    })).rejects.toMatchObject({ resultJson: { workspaceValidation: { reasonCode: "source_registration_unproven" } } });
   });
 
   it("refuses an independent clone masquerading as the selected linked worktree", async () => {

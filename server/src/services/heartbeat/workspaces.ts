@@ -3428,6 +3428,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       explicitProjectWorkspaceId,
       workspace,
       boundProjectWorkspace,
+      projectSourceWorkspaces: projectWorkspaceRows,
       candidateBaseCwds,
       managedSourceRoot: resolvePaperclipInstanceRoot(),
       materializeOriginalRepository: workspace.repoUrl && workspace.projectId ? async () => {
