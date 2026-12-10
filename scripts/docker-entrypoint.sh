@@ -24,7 +24,7 @@ if [ "$(id -u)" -ne 0 ]; then
         echo "docker-entrypoint.sh: running unprivileged as $(id -u):$(id -g); cannot remap to requested ${PUID}:${PGID}" >&2
     fi
     log "starting app as $(id -u):$(id -g)"
-    exec "$@"
+    exec "$(dirname "$0")/docker-runtime-hooks.sh" "$@"
 fi
 
 # Adjust the node user's UID/GID if they differ from the runtime request.
@@ -149,4 +149,4 @@ if [ -d "$home_dir" ]; then
 fi
 
 log "starting app as node"
-exec gosu node "$@"
+exec gosu node "$(dirname "$0")/docker-runtime-hooks.sh" "$@"

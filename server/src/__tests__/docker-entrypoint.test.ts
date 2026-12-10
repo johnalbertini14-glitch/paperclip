@@ -23,6 +23,7 @@ const execFileAsync = promisify(execFile);
  */
 
 const ENTRYPOINT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "scripts", "docker-entrypoint.sh");
+const RUNTIME_HOOKS = join(dirname(ENTRYPOINT), "docker-runtime-hooks.sh");
 
 let stubDir: string;
 let logFile: string;
@@ -110,7 +111,7 @@ describe("docker-entrypoint.sh", () => {
     const { stdout, calls } = await runEntrypoint();
 
     expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
-    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+    expect(calls).toContain(`gosu node ${RUNTIME_HOOKS} echo ENTRYPOINT-CMD-RAN`);
     expect(calls).not.toContain("usermod");
     expect(calls).not.toContain("chown");
   });
@@ -126,7 +127,7 @@ describe("docker-entrypoint.sh", () => {
     expect(calls).toContain("usermod -o -u 1001 node");
     expect(calls).toContain("groupmod -o -g 1001 node");
     expect(calls).toContain(`chown -R node:node ${stubDir}`);
-    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+    expect(calls).toContain(`gosu node ${RUNTIME_HOOKS} echo ENTRYPOINT-CMD-RAN`);
   });
 
   it("moves the app home away during the remap so usermod does not walk it", async () => {
@@ -214,7 +215,7 @@ describe("docker-entrypoint.sh", () => {
     expect(calls).not.toContain("usermod");
     expect(calls).not.toContain("groupmod");
     expect(calls.includes(`chown -R node:node ${stubDir}`)).toBe(homeMismatch);
-    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+    expect(calls).toContain(`gosu node ${RUNTIME_HOOKS} echo ENTRYPOINT-CMD-RAN`);
   });
 
   it("chowns a root-owned home before gosu even with the default UID/GID (fresh volume mount)", async () => {
@@ -229,7 +230,7 @@ describe("docker-entrypoint.sh", () => {
     expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
     expect(calls).toContain(`chown -R node:node ${stubDir}`);
     expect(calls).not.toContain("usermod");
-    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+    expect(calls).toContain(`gosu node ${RUNTIME_HOOKS} echo ENTRYPOINT-CMD-RAN`);
   });
 
   it("repairs ownership on a GID-only remap (stale group on persisted descendants)", async () => {
@@ -247,7 +248,7 @@ describe("docker-entrypoint.sh", () => {
     const { calls } = await runEntrypoint({ PAPERCLIP_HOME: stubDir });
 
     expect(calls).not.toContain("chown");
-    expect(calls).toContain("gosu node echo ENTRYPOINT-CMD-RAN");
+    expect(calls).toContain(`gosu node ${RUNTIME_HOOKS} echo ENTRYPOINT-CMD-RAN`);
   });
 
   it("honours PAPERCLIP_HOME for the ownership probe", async () => {
@@ -354,13 +355,13 @@ describe("docker-entrypoint.sh", () => {
     });
   });
 
-  it("execs directly and silently when already running as the requested user (restricted PodSecurity)", async () => {
+  it("execs through the runtime hooks when already running as the requested user (restricted PodSecurity)", async () => {
     installStubs({ uid: 1000, gid: 1000 });
 
     const { stdout, stderr, calls } = await runEntrypoint();
 
     expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
-    expect(stderr).toBe("");
+    expect(stderr).toContain("[docker-runtime-hooks] preflight: no");
     expect(calls).toBe("");
   });
 
