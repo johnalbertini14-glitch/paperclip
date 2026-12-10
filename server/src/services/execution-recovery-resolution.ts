@@ -89,10 +89,13 @@ type ExecutionReconciliationInput = {
   decision: ExecutionReconciliation | undefined;
   /** Board-only source repair: never authorize a continuation of this run. */
   workspaceRepairOnly?: boolean;
+  /** Validated Board handback context for a settled action only. */
+  boardHandback?: { actionId: string; currentOwnerAgentId: string; sourceAgentId: string };
   controllerContainment?: { actionId: string; actorId: string };
 };
 
 export async function validateExecutionReconciliation(input: ExecutionReconciliationInput) {
+  if (input.boardHandback && input.workspaceRepairOnly) throw conflict("Board handback cannot be combined with workspace-only repair.");
   if (input.controllerContainment) {
     // Validation and contained-owner settlement must roll back together even
     // when a caller is not already inside the board route's transaction.
@@ -102,7 +105,7 @@ export async function validateExecutionReconciliation(input: ExecutionReconcilia
 }
 
 async function validateExecutionReconciliationInScope(input: ExecutionReconciliationInput) {
-  const { db, companyId, issueId, agentId, decision } = input;
+  const { db, companyId, issueId, agentId, decision, boardHandback } = input;
   if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly)) {
     throw conflict(
       "Reconcile the recorded execution and its action outcomes before continuing this task.",
@@ -141,15 +144,37 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
     review?.status === "pending" &&
     review.currentParticipant?.type === "agent" &&
     review.currentParticipant.agentId === run?.agentId;
+  let isBoardHandback = false;
+  if (boardHandback) {
+    const [action] = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, boardHandback.actionId),
+      eq(issueRecoveryActions.sourceIssueId, issueId),
+    ));
+    const [sourceAgent] = run?.agentId ? await db.select().from(agents).where(and(
+      eq(agents.companyId, companyId), eq(agents.id, run.agentId),
+    )) : [];
+    const [currentOwner] = await db.select().from(agents).where(and(
+      eq(agents.companyId, companyId), eq(agents.id, boardHandback.currentOwnerAgentId),
+    ));
+    isBoardHandback = Boolean(task?.status === "todo" && task.assigneeAgentId === boardHandback.currentOwnerAgentId &&
+      agentId === boardHandback.currentOwnerAgentId && run && run.agentId === boardHandback.sourceAgentId &&
+      run.agentId !== boardHandback.currentOwnerAgentId && sourceAgent?.companyId === companyId &&
+      currentOwner?.role === "cto" && action?.ownerType === "board" &&
+      action.returnOwnerAgentId === boardHandback.sourceAgentId && action.evidence.runId === run.id &&
+      EXECUTION_RECONCILIATION_CAUSES.includes(action.cause as (typeof EXECUTION_RECONCILIATION_CAUSES)[number]) &&
+      (action.evidence.automaticRecovery as { replay?: string } | undefined)?.replay === "blocked" &&
+      ["active", "resolved"].includes(action.status) && (action.status !== "resolved" || action.outcome === "blocked"));
+  }
   const retainedWorkspace = hasRequiredWorkspaceRecovery(run?.resultJson);
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||
     (repairOnly && run?.runtimeMode === "legacy" && run.status === "succeeded");
   if (
     (input.workspaceRepairOnly && !retainedWorkspace) ||
+    (boardHandback && !isBoardHandback) ||
     !run ||
     !task ||
-    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
+    (!repairOnly && !isBoardHandback && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
     (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issueId ||
     !terminalRepairSource
   ) {
@@ -245,13 +270,23 @@ export async function markExecutionReconciliation(
   db: Db,
   action: Pick<
     typeof issueRecoveryActions.$inferSelect,
-    "companyId" | "id" | "evidence" | "sourceIssueId"
+    "companyId" | "id" | "evidence" | "sourceIssueId" | "ownerType" | "returnOwnerAgentId"
   >,
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean; boardHandback?: { actionId: string; currentOwnerAgentId: string; sourceAgentId: string } },
 ) {
+  const handback = options?.boardHandback;
+  if (handback && options?.workspaceRepairOnly) throw conflict("Board handback cannot be combined with workspace-only repair.");
+  if (handback) {
+    const [task] = await db.select().from(issues).where(and(eq(issues.companyId, action.companyId), eq(issues.id, action.sourceIssueId)));
+    const [owner] = await db.select().from(agents).where(and(eq(agents.companyId, action.companyId), eq(agents.id, handback.currentOwnerAgentId)));
+    if (action.id !== handback.actionId || action.ownerType !== "board" || action.returnOwnerAgentId !== handback.sourceAgentId ||
+      action.evidence.runId !== decision.runId || (action.evidence.automaticRecovery as { replay?: string } | undefined)?.replay !== "blocked" ||
+      task?.status !== "todo" || task.assigneeAgentId !== handback.currentOwnerAgentId || owner?.role !== "cto" || deliveryOwner)
+      throw conflict("The Board execution handback no longer matches its locked source, task owner, or delivery target.");
+  }
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {

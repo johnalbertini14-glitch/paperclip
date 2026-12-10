@@ -10850,6 +10850,7 @@ export function issueRoutes(
           }
         }
 
+        let boardHandback: { actionId: string; currentOwnerAgentId: string; sourceAgentId: string } | undefined;
         const controllerContainment = executionReconciliation?.controllerStopped === true
           || executionReconciliation?.controllerAuthorityDigest !== undefined;
         if (controllerContainment) {
@@ -10869,6 +10870,11 @@ export function issueRoutes(
           requiresExecutionReconciliation(activeRecoveryAction.cause)
         ) {
           assertBoard(req);
+          boardHandback = activeRecoveryAction.ownerType === "board" && activeRecoveryAction.returnOwnerAgentId &&
+            lockedIssue.assigneeAgentId && activeRecoveryAction.returnOwnerAgentId !== lockedIssue.assigneeAgentId
+            ? { actionId: activeRecoveryAction.id, currentOwnerAgentId: lockedIssue.assigneeAgentId,
+              sourceAgentId: activeRecoveryAction.returnOwnerAgentId }
+            : undefined;
           await validateExecutionReconciliation({
             db: tx as unknown as Db,
             companyId: lockedIssue.companyId,
@@ -10878,6 +10884,7 @@ export function issueRoutes(
               activeRecoveryAction.evidence.runId ??
               activeRecoveryAction.evidence.sourceRunId,
             decision: executionReconciliation,
+            ...(boardHandback ? { boardHandback } : {}),
           });
         } else if (executionReconciliation) {
           throw conflict(
@@ -10941,7 +10948,7 @@ export function issueRoutes(
             chatRetry
               ? { kind: "chat_failed_run_retry", actionId: chatRetry.actionId }
               : undefined,
-            controllerContainment ? { controllerContainmentOnly: true } : undefined,
+            controllerContainment ? { controllerContainmentOnly: true } : boardHandback ? { boardHandback } : undefined,
           );
         }
         let issue = lockedIssue;

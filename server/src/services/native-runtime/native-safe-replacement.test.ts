@@ -144,6 +144,42 @@ const support = externalDatabaseUrl
       });
       return { companyId, agentId, issueId, runId };
     }
+    it("rejects a mismatched Board handback context", async () => {
+      const source = await seed();
+      const decision = { runId: source.runId, providerStopped: true as const, actionOutcome: "not_performed" as const,
+        outcomeEvidence: "Verified the stopped provider and no external action occurred." };
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, source.issueId));
+      await expect(validateExecutionReconciliation({ db, companyId: source.companyId, issueId: source.issueId,
+        agentId: source.agentId, sourceRunId: source.runId, decision,
+        boardHandback: { actionId: randomUUID(), currentOwnerAgentId: source.agentId, sourceAgentId: source.agentId },
+      })).rejects.toThrow("source or task owner changed");
+    });
+    it("accepts only a Board handback to the current CTO and preserves durable ownership", async () => {
+      const source = await seed();
+      const currentOwnerAgentId = randomUUID();
+      await db.insert(agents).values({ id: currentOwnerAgentId, companyId: source.companyId, name: "Current CTO", role: "cto", adapterType: "paperclip_runner" });
+      await db.update(issues).set({ status: "todo", assigneeAgentId: currentOwnerAgentId }).where(eq(issues.id, source.issueId));
+      const [action] = await db.insert(issueRecoveryActions).values({ companyId: source.companyId, sourceIssueId: source.issueId,
+        kind: "active_run_watchdog", status: "resolved", ownerType: "board", returnOwnerAgentId: source.agentId,
+        cause: "legacy_execution_requires_reconciliation", fingerprint: source.runId, outcome: "blocked",
+        evidence: { runId: source.runId, automaticRecovery: { replay: "blocked" }, unrelatedReplayEvidence: { keep: true } },
+        nextAction: "Verify the stopped execution before restarting." }).returning();
+      const decision = { runId: source.runId, providerStopped: true as const, actionOutcome: "not_performed" as const,
+        outcomeEvidence: "Verified the stopped provider and no external action occurred." };
+      const handback = { actionId: action!.id, currentOwnerAgentId, sourceAgentId: source.agentId };
+      await expect(validateExecutionReconciliation({ db, companyId: source.companyId, issueId: source.issueId,
+        agentId: currentOwnerAgentId, sourceRunId: source.runId, decision, boardHandback: { ...handback, sourceAgentId: randomUUID() },
+      })).rejects.toThrow("source or task owner changed");
+      await expect(validateExecutionReconciliation({ db, companyId: source.companyId, issueId: source.issueId,
+        agentId: currentOwnerAgentId, sourceRunId: source.runId, decision, boardHandback: handback,
+      })).resolves.toMatchObject({ id: source.runId });
+      await markExecutionReconciliation(db, action!, decision, "board-operator", undefined, { boardHandback: handback });
+      const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id));
+      expect(recorded).toMatchObject({ evidence: { unrelatedReplayEvidence: { keep: true }, continuationDelivery: "pending" } });
+      await expect(markExecutionReconciliation(db, recorded!, decision, "board-operator", undefined, {
+        workspaceRepairOnly: true, boardHandback: handback,
+      })).rejects.toThrow("cannot be combined");
+    });
     it.each(["verified", "unproven", "unknown_action"] as const)(
       "preserves saved work and a queued request at a controlled recovery boundary (%s)",
       async (mode) => {
