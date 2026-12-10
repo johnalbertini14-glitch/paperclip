@@ -145,7 +145,7 @@ describe("persisted Git workspace source", () => {
     const { original, input } = await fixture();
     const result = await resolvePersistedGitWorkspaceSource({ ...input,
       candidateBaseCwds: [],
-      projectSourceWorkspaces: [{ id: "registered-original", companyId: "company", projectId: "project", cwd: original }],
+      projectSourceWorkspaces: [{ id: "registered-original", companyId: "company", projectId: "project", cwd: original, repoUrl: input.workspace.repoUrl }],
     });
     expect(result).toBe(original);
   });
@@ -155,8 +155,8 @@ describe("persisted Git workspace source", () => {
     await expect(resolvePersistedGitWorkspaceSource({ ...input,
       candidateBaseCwds: [],
       projectSourceWorkspaces: [
-        { id: "other-project", companyId: "company", projectId: "other", cwd: original },
-        { id: "other-company", companyId: "other", projectId: "project", cwd: original },
+        { id: "other-project", companyId: "company", projectId: "other", cwd: original, repoUrl: "https://example.invalid/other.git" },
+        { id: "other-company", companyId: "other", projectId: "project", cwd: original, repoUrl: input.workspace.repoUrl },
       ],
     })).rejects.toMatchObject({ resultJson: { workspaceValidation: { reasonCode: "source_registration_unproven" } } });
   });
