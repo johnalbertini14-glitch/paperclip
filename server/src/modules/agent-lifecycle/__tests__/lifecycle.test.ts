@@ -525,6 +525,27 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
   });
 
+  it("bounds the stop check to runs that can still matter (30k terminal history)", async () => {
+    const agent = await hire();
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status, invocation_source, runtime_mode, started_at, finished_at)
+      select ${companyId}::uuid, ${agent.id}::uuid, 'succeeded', 'on_demand', 'native', now() - interval '3 days', now() - interval '3 days'
+      from generate_series(1, 30000)`);
+    const select = vi.spyOn(db, "select");
+    try {
+      expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+      const fullRunScans = select.mock.calls.filter(([fields]) => fields === undefined);
+      expect(fullRunScans).toHaveLength(0);
+    } finally { select.mockRestore(); }
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running", invocationSource: "on_demand",
+      runtimeMode: "native", startedAt: new Date(), processPid: process.pid });
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    const [oldLive] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "cancelled", invocationSource: "on_demand",
+      runtimeMode: "native", startedAt: new Date(Date.now() - 3 * 86_400_000), finishedAt: new Date(), processPid: process.pid }).returning();
+    expect(oldLive).toBeDefined();
+    await db.delete(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agent.id), eq(heartbeatRuns.status, "running")));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  }, 120_000);
+
   it("does not advance termination while a cancelled process still runs", async () => {
     const agent = await hire();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
