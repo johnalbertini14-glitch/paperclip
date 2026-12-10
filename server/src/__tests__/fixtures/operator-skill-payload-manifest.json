@@ -1,0 +1,67 @@
+[
+  {
+    "path": "skills/paperclip/paperclip-mutating-call-timeout-retry-safety/SKILL.md",
+    "sha256": "524990531abe20e5e6b8367a4b390eaf282d30bea1764f3a052b4333dc789a3b",
+    "bytes": 7836
+  },
+  {
+    "path": "skills/paperclip/paperclip-board-audit-measurement-integrity/SKILL.md",
+    "sha256": "515c551a4f9e13369f08102eebbac53d52284495a8e5aff95bb84f74cdffe10c",
+    "bytes": 11700
+  },
+  {
+    "path": "skills/paperclip/revcortex-mirror-ff-autosync-fire/SKILL.md",
+    "sha256": "27af090697fd271e2ffaf5713db3b834a53735fdfa9ab43a0c83896ed91e13b4",
+    "bytes": 34836
+  },
+  {
+    "path": "skills/paperclip/paperclip-store-byte-integrity/SKILL.md",
+    "sha256": "de16dac71422e24a486d4e344ae7322d394b6bf566cd3187ad75b1334adb4115",
+    "bytes": 8964
+  },
+  {
+    "path": "skills/paperclip/paperclip-timer-wake-run-rebind/SKILL.md",
+    "sha256": "2c2ae848f2ddbf1d7cd829712b521dbfc7eddf65469a1ecdc6ff7905337fabb6",
+    "bytes": 7207
+  },
+  {
+    "path": "skills/paperclip/paperclip-document-revision-currency/SKILL.md",
+    "sha256": "e3ebc130387205083a93519459e345bb39345b2fa9984abc3912181e178e65cc",
+    "bytes": 3818
+  },
+  {
+    "path": "skills/paperclip/paperclip-connector-token-refresh-path-mapping/SKILL.md",
+    "sha256": "b4b86ac4bf432e721d2e7fcb2afd57e9003c6d0f5eb8428ee0db4592ce36ac23",
+    "bytes": 3284
+  },
+  {
+    "path": "skills/paperclip/paperclip-cross-agent-contract-gate-routing/SKILL.md",
+    "sha256": "c92f0a6936ce7543ad7a66ef17cb8b7238d460f1f6eb1a81a3abecd698353305",
+    "bytes": 5568
+  },
+  {
+    "path": "skills/paperclip/paperclip-agent-gates-and-instructions/SKILL.md",
+    "sha256": "b1337017e59c3c6b67a718a859e0e0f3be4b187ebfb7863ab1861b956865c640",
+    "bytes": 8846
+  },
+  {
+    "path": "skills/paperclip/paperclip-unbound-run-delivery/SKILL.md",
+    "sha256": "a9856da1b4c97afe47b310be938ccd254ca6fef8b73df18995b2f26f4580ba6a",
+    "bytes": 34957
+  },
+  {
+    "path": "skills/paperclip/paperclip-execution-policy-stages/SKILL.md",
+    "sha256": "00a9eca7186ea1861385592fc8f545abdfeca10c8843fbab6d8ae32bac8cf86a",
+    "bytes": 12042
+  },
+  {
+    "path": "skills/paperclip/paperclip-supersede-flag-guard/SKILL.md",
+    "sha256": "36955a498946557c131435e30b20d491aa2dc676be725f1cf4f55035136a8932",
+    "bytes": 6465
+  },
+  {
+    "path": "skills/paperclip/paperclip-worktree-storage-sweep/SKILL.md",
+    "sha256": "e5e01ee323f71540aa3c9e67266981a2f371f89f593742b34c2807d291dcc158",
+    "bytes": 16534
+  }
+]

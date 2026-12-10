@@ -29,6 +29,7 @@ import { companySkillService } from "../services/company-skills.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
+import { syncSkills as syncHermesSkills } from "@paperclipai/hermes-paperclip-adapter/server";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -373,6 +374,60 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     });
     await expect(fs.readFile(path.join(restoredSkill!.source, "SKILL.md"), "utf8"))
       .resolves.toContain("Version one.");
+  });
+
+  it("native runtime skill sync followed by Hermes wrapper reconciliation is idempotent and preserves foreign installations", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Native Hermes Skill Reconciliation",
+      issuePrefix: `H${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: "responsible-user",
+    });
+
+    const skillKey = "paperclipai/paperclip/paperclip";
+    const [nativeSkill] = await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      onlyKeys: new Set([skillKey]),
+    });
+    expect(nativeSkill).toMatchObject({ key: skillKey, runtimeName: "paperclip", sourceStatus: "available" });
+    if (!nativeSkill || nativeSkill.sourceStatus !== "available") throw new Error("Native Paperclip skill was not materialized");
+
+    const wrapperHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-native-reconcile-"));
+    cleanupDirs.add(wrapperHome);
+    const alias = path.join(wrapperHome, "catalog-skills", nativeSkill.runtimeName);
+    await fs.mkdir(path.dirname(alias), { recursive: true });
+    await fs.cp(nativeSkill.source, alias, { recursive: true });
+    const skillsHome = path.join(wrapperHome, ".hermes", "skills");
+    const target = path.join(skillsHome, nativeSkill.runtimeName);
+    await fs.mkdir(skillsHome, { recursive: true });
+    await fs.symlink(alias, target);
+
+    const syncInput = {
+      adapterType: "hermes_local",
+      agentId: randomUUID(),
+      companyId,
+      config: { env: { HOME: wrapperHome }, paperclipRuntimeSkills: [nativeSkill] },
+    };
+    await syncHermesSkills(syncInput, []);
+    expect(await fs.readlink(target)).toBe(alias);
+    expect(await fs.readFile(path.join(alias, "SKILL.md"), "utf8"))
+      .toBe(await fs.readFile(path.join(nativeSkill.source, "SKILL.md"), "utf8"));
+
+    await syncHermesSkills(syncInput, []);
+    expect(await fs.readlink(target)).toBe(alias);
+
+    const foreign = path.join(wrapperHome, "foreign-installation", nativeSkill.runtimeName);
+    await fs.mkdir(foreign, { recursive: true });
+    await fs.writeFile(path.join(foreign, "SKILL.md"), "# Different installation\n", "utf8");
+    await fs.unlink(target);
+    await fs.symlink(foreign, target);
+    await Promise.all([
+      expect(syncHermesSkills(syncInput, [])).rejects.toThrow("occupied by another installation"),
+      expect(syncHermesSkills(syncInput, [])).rejects.toThrow("occupied by another installation"),
+    ]);
+    expect(await fs.readlink(target)).toBe(foreign);
+    expect(await fs.readFile(path.join(foreign, "SKILL.md"), "utf8")).toBe("# Different installation\n");
   });
 
   it("delivers installed connections without exposing gateway bearers in adapter config or logs", async () => {
