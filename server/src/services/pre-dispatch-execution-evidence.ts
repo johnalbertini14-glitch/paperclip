@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -75,7 +75,20 @@ export function effectiveReconciliationHoldPredicate() {
   return and(
     inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
     or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+        and not (
+          coalesce(${issueRecoveryActions.evidence}->'automaticRecovery'->>'policy', '') = 'preserve_without_replay_v1'
+          and coalesce(${issueRecoveryActions.outcome}, '') = 'blocked'
+          and ${issueRecoveryActions.cause} in ('legacy_execution_requires_reconciliation', 'execution_finalization_deadline_exceeded')
+          and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
+          and exists (select 1 from ${heartbeatRuns} held_run
+            where held_run.id = case when ${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId'
+              ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              then (${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId')::uuid end
+            and held_run.status in ('failed', 'timed_out', 'interrupted', 'cancelled'))
+          and exists (select 1 from ${issues} held_source
+            where held_source.id = ${issueRecoveryActions.sourceIssueId} and held_source.status <> 'blocked')
+        )`),
   )!;
 }
 
