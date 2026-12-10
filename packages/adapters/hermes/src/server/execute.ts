@@ -18,7 +18,8 @@
  *   --source           session source tag for filtering
  */
 
-import fs from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import type {
@@ -458,141 +459,163 @@ export async function execute(
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
   const useQuiet = cfgBoolean(config.quiet) === true; // default false
-  const args: string[] = ["chat", "-q", prompt];
-  if (useQuiet) args.push("-Q");
-
-  if (model) {
-    args.push("-m", model);
-  }
-
-  // Always pass --provider when we have a resolved one (not "auto").
-  // "auto" means Hermes will decide on its own — no need to pass it.
-  if (resolvedProvider !== "auto") {
-    args.push("--provider", resolvedProvider);
-  }
-
-  if (toolsets) {
-    args.push("-t", toolsets);
-  }
-
-  if (maxTurns && maxTurns > 0) {
-    args.push("--max-turns", String(maxTurns));
-  }
-
-  if (worktreeMode) args.push("-w");
-  if (checkpoints) args.push("--checkpoints");
-  if (cfgBoolean(config.verbose) === true) args.push("-v");
-
-  // Tag sessions as "tool" source so they don't clutter the user's session history.
-  // Requires hermes-agent >= PR #3255 (feat/session-source-tag).
-  args.push("--source", "tool");
-
-  // Bypass Hermes dangerous-command approval prompts.
-  // Paperclip agents run as non-interactive subprocesses with no TTY,
-  // so approval prompts would always timeout and deny legitimate commands
-  // (curl, python3 -c, etc.). Agents operate in a sandbox — the approval
-  // system is designed for human-attended interactive sessions.
-  args.push("--yolo");
-
-  // Failed resumes remain failures. Do not infer a safe restart from CLI text.
-  if (sessionId) args.push("--resume", sessionId);
-  if (extraArgs?.length) args.push(...extraArgs);
-
-  // ── Build environment ──────────────────────────────────────────────────
-  const userEnv = config.env as Record<string, string> | undefined;
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
-    ...(userEnv && typeof userEnv === "object" ? userEnv : {}),
-    ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
-    ...buildRuntimeToolsEnv(ctx.runtimeTools),
-  };
-
-  // Scope the overlay to this child process. Read the current bundle on every
-  // invocation; never infer its availability from a persisted session ID.
-  // Preserve an operator's explicit overlay before Paperclip's instructions.
-  env.HERMES_EPHEMERAL_SYSTEM_PROMPT = joinPromptSections([
-    env.HERMES_EPHEMERAL_SYSTEM_PROMPT,
-    agentInstructions,
-    renderTemplate(HERMES_SYSTEM_PROMPT_TEMPLATE, {
-      agent: ctx.agent,
-    }),
-  ]);
-
-  if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
-
-  // PAPERCLIP_API_KEY is never accepted from config — the harness-minted run
-  // token is the only source of Paperclip API identity.
-  delete env.PAPERCLIP_API_KEY;
-  // Wake context travels in the prompt; drop both inherited and configured copies.
-  delete env.PAPERCLIP_WAKE_PAYLOAD_JSON;
-  if ((ctx as any).authToken) env.PAPERCLIP_API_KEY = (ctx as any).authToken;
-
-  // BUG FIX: Read task context from ctx.context (wake context), not ctx.config (adapter config)
-  const ctxContext = (ctx as any).context || {};
-  const envTaskId = cfgString(ctxContext.taskId) || cfgString(ctxContext.issueId) || cfgString(ctx.config?.taskId);
-  if (envTaskId) env.PAPERCLIP_TASK_ID = envTaskId;
-  const envWakeReason = cfgString(ctxContext.wakeReason) || cfgString(ctx.config?.wakeReason);
-  if (envWakeReason) env.PAPERCLIP_WAKE_REASON = envWakeReason;
-  const envCommentId = cfgString(ctxContext.commentId) || cfgString(ctxContext.wakeCommentId) || cfgString(ctx.config?.commentId);
-  if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
-
-  // ── Resolve working directory ──────────────────────────────────────────
-  const workspace = ctx.context?.paperclipWorkspace;
-  const workspaceCwd = workspace && typeof workspace === "object"
-    ? cfgString((workspace as Record<string, unknown>).cwd)
-    : undefined;
-  const cwd =
-    cfgString(config.cwd) || workspaceCwd || cfgString(ctx.config?.workspaceDir) || ".";
+  const maxSafeQueryArgBytes = 96 * 1024;
+  let promptTempDir: string | null = null;
+  let result: Awaited<ReturnType<typeof runChildProcess>>;
+  // Own the temporary directory from allocation through all setup and execution exits.
   try {
-    await ensureAbsoluteDirectory(cwd);
-  } catch {
-    // Non-fatal
-  }
+    const args: string[] = ["chat"];
+    if (Buffer.byteLength(prompt, "utf8") > maxSafeQueryArgBytes) {
+      promptTempDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-prompt-"));
+      const promptPath = path.join(promptTempDir, "query.txt");
+      await fs.writeFile(promptPath, prompt, { encoding: "utf8", mode: 0o600 });
+      args.push("--query-file", promptPath);
+      await ctx.onLog(
+        "stdout",
+        `[hermes] Prompt exceeds safe argv size; using protected query file (${Buffer.byteLength(prompt, "utf8")} bytes)\n`,
+      );
+    } else {
+      args.push("-q", prompt);
+    }
+    if (useQuiet) args.push("-Q");
 
-  // ── Log start ──────────────────────────────────────────────────────────
-  await ctx.onLog(
-    "stdout",
-    `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
-  );
-  if (sessionId) {
+    if (model) {
+      args.push("-m", model);
+    }
+
+    // Always pass --provider when we have a resolved one (not "auto").
+    // "auto" means Hermes will decide on its own — no need to pass it.
+    if (resolvedProvider !== "auto") {
+      args.push("--provider", resolvedProvider);
+    }
+
+    if (toolsets) {
+      args.push("-t", toolsets);
+    }
+
+    if (maxTurns && maxTurns > 0) {
+      args.push("--max-turns", String(maxTurns));
+    }
+
+    if (worktreeMode) args.push("-w");
+    if (checkpoints) args.push("--checkpoints");
+    if (cfgBoolean(config.verbose) === true) args.push("-v");
+
+    // Tag sessions as "tool" source so they don't clutter the user's session history.
+    // Requires hermes-agent >= PR #3255 (feat/session-source-tag).
+    args.push("--source", "tool");
+
+    // Bypass Hermes dangerous-command approval prompts.
+    // Paperclip agents run as non-interactive subprocesses with no TTY,
+    // so approval prompts would always timeout and deny legitimate commands
+    // (curl, python3 -c, etc.). Agents operate in a sandbox — the approval
+    // system is designed for human-attended interactive sessions.
+    args.push("--yolo");
+
+    // Failed resumes remain failures. Do not infer a safe restart from CLI text.
+    if (sessionId) args.push("--resume", sessionId);
+    if (extraArgs?.length) args.push(...extraArgs);
+
+    // ── Build environment ──────────────────────────────────────────────────
+    const userEnv = config.env as Record<string, string> | undefined;
+    const env: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      ...(userEnv && typeof userEnv === "object" ? userEnv : {}),
+      ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
+      ...buildRuntimeToolsEnv(ctx.runtimeTools),
+    };
+
+    // Scope the overlay to this child process. Read the current bundle on every
+    // invocation; never infer its availability from a persisted session ID.
+    // Preserve an operator's explicit overlay before Paperclip's instructions.
+    env.HERMES_EPHEMERAL_SYSTEM_PROMPT = joinPromptSections([
+      env.HERMES_EPHEMERAL_SYSTEM_PROMPT,
+      agentInstructions,
+      renderTemplate(HERMES_SYSTEM_PROMPT_TEMPLATE, {
+        agent: ctx.agent,
+      }),
+    ]);
+
+    if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
+
+    // PAPERCLIP_API_KEY is never accepted from config — the harness-minted run
+    // token is the only source of Paperclip API identity.
+    delete env.PAPERCLIP_API_KEY;
+    // Wake context travels in the prompt; drop both inherited and configured copies.
+    delete env.PAPERCLIP_WAKE_PAYLOAD_JSON;
+    if ((ctx as any).authToken) env.PAPERCLIP_API_KEY = (ctx as any).authToken;
+
+    // BUG FIX: Read task context from ctx.context (wake context), not ctx.config (adapter config)
+    const ctxContext = (ctx as any).context || {};
+    const envTaskId = cfgString(ctxContext.taskId) || cfgString(ctxContext.issueId) || cfgString(ctx.config?.taskId);
+    if (envTaskId) env.PAPERCLIP_TASK_ID = envTaskId;
+    const envWakeReason = cfgString(ctxContext.wakeReason) || cfgString(ctx.config?.wakeReason);
+    if (envWakeReason) env.PAPERCLIP_WAKE_REASON = envWakeReason;
+    const envCommentId = cfgString(ctxContext.commentId) || cfgString(ctxContext.wakeCommentId) || cfgString(ctx.config?.commentId);
+    if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
+
+    // ── Resolve working directory ──────────────────────────────────────────
+    const workspace = ctx.context?.paperclipWorkspace;
+    const workspaceCwd = workspace && typeof workspace === "object"
+      ? cfgString((workspace as Record<string, unknown>).cwd)
+      : undefined;
+    const cwd =
+      cfgString(config.cwd) || workspaceCwd || cfgString(ctx.config?.workspaceDir) || ".";
+    try {
+      await ensureAbsoluteDirectory(cwd);
+    } catch {
+      // Non-fatal
+    }
+
+    // ── Log start ──────────────────────────────────────────────────────────
     await ctx.onLog(
       "stdout",
-      `[hermes] Resuming session: ${sessionId}\n`,
+      `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
     );
-  }
-
-  // ── Execute ────────────────────────────────────────────────────────────
-  // Hermes writes non-error noise to stderr (MCP init, INFO logs, etc).
-  // Paperclip renders all stderr as red/error in the UI.
-  // Wrap onLog to reclassify benign stderr lines as stdout.
-  const wrappedOnLog = async (stream: "stdout" | "stderr", chunk: string) => {
-    if (stream === "stderr") {
-      const trimmed = chunk.trimEnd();
-      // Benign patterns that should NOT appear as errors:
-      // - Structured log lines: [timestamp] INFO/DEBUG/WARN: ...
-      // - MCP server registration messages
-      // - Python import/site noise
-      const isBenign = /^\[?\d{4}[-/]\d{2}[-/]\d{2}T/.test(trimmed) || // structured timestamps
-        /^[A-Z]+:\s+(INFO|DEBUG|WARN|WARNING)\b/.test(trimmed) || // log levels
-        /Successfully registered all tools/.test(trimmed) ||
-        /MCP [Ss]erver/.test(trimmed) ||
-        /tool registered successfully/.test(trimmed) ||
-        /Application initialized/.test(trimmed);
-      if (isBenign) {
-        return ctx.onLog("stdout", chunk);
-      }
+    if (sessionId) {
+      await ctx.onLog(
+        "stdout",
+        `[hermes] Resuming session: ${sessionId}\n`,
+      );
     }
-    return ctx.onLog(stream, chunk);
-  };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
-    cwd,
-    env,
-    timeoutSec,
-    graceSec,
-    onLog: wrappedOnLog,
-    onSpawn: ctx.onSpawn,
-  });
+    // ── Execute ────────────────────────────────────────────────────────────
+    // Hermes writes non-error noise to stderr (MCP init, INFO logs, etc).
+    // Paperclip renders all stderr as red/error in the UI.
+    // Wrap onLog to reclassify benign stderr lines as stdout.
+    const wrappedOnLog = async (stream: "stdout" | "stderr", chunk: string) => {
+      if (stream === "stderr") {
+        const trimmed = chunk.trimEnd();
+        // Benign patterns that should NOT appear as errors:
+        // - Structured log lines: [timestamp] INFO/DEBUG/WARN: ...
+        // - MCP server registration messages
+        // - Python import/site noise
+        const isBenign = /^\[?\d{4}[-/]\d{2}[-/]\d{2}T/.test(trimmed) || // structured timestamps
+          /^[A-Z]+:\s+(INFO|DEBUG|WARN|WARNING)\b/.test(trimmed) || // log levels
+          /Successfully registered all tools/.test(trimmed) ||
+          /MCP [Ss]erver/.test(trimmed) ||
+          /tool registered successfully/.test(trimmed) ||
+          /Application initialized/.test(trimmed);
+        if (isBenign) {
+          return ctx.onLog("stdout", chunk);
+        }
+      }
+      return ctx.onLog(stream, chunk);
+    };
+
+    result = await runChildProcess(ctx.runId, hermesCmd, args, {
+      cwd,
+      env,
+      timeoutSec,
+      graceSec,
+      onLog: wrappedOnLog,
+      onSpawn: ctx.onSpawn,
+    });
+  } finally {
+    if (promptTempDir) {
+      await fs.rm(promptTempDir, { recursive: true, force: true });
+    }
+  }
 
   // ── Parse output ───────────────────────────────────────────────────────
   const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");

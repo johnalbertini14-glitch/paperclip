@@ -150,6 +150,47 @@ test("Hermes rejects a live symlink owned by another operational skill", async (
         }],
       },
     }, [])).rejects.toThrow("occupied by another installation");
+    expect(await fs.readlink(target)).toBe(conflictingSource);
+    expect(await fs.readFile(path.join(conflictingSource, "SKILL.md"), "utf8")).toBe("# External skill\n");
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("Hermes preserves a byte-identical alias symlink without changing the installation", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-core-alias-"));
+  try {
+    const source = path.join(home, "runtime-skills", "paperclip");
+    const alias = path.join(home, "catalog-skills", "paperclip");
+    const target = path.join(home, ".hermes", "skills", "paperclip");
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, "SKILL.md"), "# Paperclip\n", "utf8");
+    await fs.mkdir(alias, { recursive: true });
+    await fs.writeFile(path.join(alias, "SKILL.md"), "# Paperclip\n", "utf8");
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.symlink(alias, target);
+    const adapter = createServerAdapter();
+    const syncInput = {
+      adapterType: "hermes_local",
+      agentId: "11111111-1111-4111-8111-111111111111",
+      companyId: "22222222-2222-4222-8222-222222222222",
+      config: {
+        env: { HOME: home },
+        paperclipRuntimeSkills: [{
+          key: "paperclipai/paperclip/paperclip",
+          runtimeName: "paperclip",
+          source,
+        }],
+      },
+    };
+
+    await adapter.syncSkills?.(syncInput, []);
+    expect(await fs.readlink(target)).toBe(alias);
+    expect(await fs.readFile(path.join(alias, "SKILL.md"), "utf8")).toBe("# Paperclip\n");
+
+    // Repeated reconciliation keeps the existing alias and does not repoint it.
+    await expect(adapter.syncSkills?.(syncInput, [])).resolves.toBeDefined();
+    expect(await fs.readlink(target)).toBe(alias);
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }

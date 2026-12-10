@@ -31,6 +31,7 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
 vi.mock("node:fs/promises", () => ({
   readFile: vi.fn(async () => ""),
   writeFile: vi.fn(async () => undefined),
+  mkdtemp: vi.fn(async (prefix: string) => `${prefix}test`),
   mkdir: vi.fn(async () => undefined),
   rm: vi.fn(async () => undefined),
   access: vi.fn(async () => undefined),
@@ -40,6 +41,7 @@ vi.mock("node:fs/promises", () => ({
 
 import { execute } from "./execute.js";
 import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
+import * as fs from "node:fs/promises";
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
   const onSpawn = vi.fn(async () => undefined);
@@ -81,6 +83,50 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 describe("hermes-local adapter onSpawn forwarding", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("uses the unchanged -q argv shape for a small prompt", async () => {
+    const { ctx } = makeCtx({ promptTemplate: "{{taskBody}}" });
+    await execute({ ...ctx, context: { ...ctx.context, taskBody: "small prompt" } } as any);
+    const args = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![2];
+    expect(args[0]).toBe("chat");
+    expect(args[1]).toBe("-q");
+    expect(args[2]).toContain("small prompt");
+    expect(args).not.toContain("--query-file");
+  });
+
+  it("passes an oversized prompt through a protected query file and cleans it up", async () => {
+    const { ctx } = makeCtx({ promptTemplate: "{{taskBody}}" });
+    const prompt = "x".repeat(96 * 1024 + 1);
+    await execute({ ...ctx, context: { ...ctx.context, taskBody: prompt } } as any);
+
+    const args = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![2];
+    expect(args[0]).toBe("chat");
+    expect(args[1]).toBe("--query-file");
+    expect(args[2]).toMatch(/paperclip-hermes-prompt-.*\/query\.txt$/);
+    expect(args).not.toContain(prompt);
+    expect(vi.mocked(fs.writeFile)).toHaveBeenCalledWith(
+      args[2],
+      expect.stringContaining(prompt),
+      { encoding: "utf8", mode: 0o600 },
+    );
+    expect(vi.mocked(fs.rm)).toHaveBeenCalledWith(
+      expect.stringMatching(/paperclip-hermes-prompt-/),
+      { recursive: true, force: true },
+    );
+  });
+
+  it("cleans up the protected query file when child execution rejects", async () => {
+    vi.mocked(serverUtils.runChildProcess).mockRejectedValueOnce(new Error("spawn failed"));
+    const { ctx } = makeCtx({ promptTemplate: "{{taskBody}}" });
+    const prompt = "x".repeat(96 * 1024 + 1);
+
+    await expect(execute({ ...ctx, context: { ...ctx.context, taskBody: prompt } } as any))
+      .rejects.toThrow("spawn failed");
+    expect(vi.mocked(fs.rm)).toHaveBeenCalledWith(
+      expect.stringMatching(/paperclip-hermes-prompt-/),
+      { recursive: true, force: true },
+    );
   });
 
   it("forwards ctx.onSpawn to runChildProcess", async () => {
@@ -207,6 +253,48 @@ describe("hermes-local adapter onSpawn forwarding", () => {
 
     expect(result.errorMessage).toBeUndefined();
   });
+
+  it.each(["query-log", "start-log", "partial-write"])(
+    "removes real protected prompt resources after setup failure: %s",
+    async (failure) => {
+      const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      let created: string | undefined;
+      let wroteFile = false;
+      vi.mocked(fs.mkdtemp).mockImplementation(async (prefix) => {
+        created = await real.mkdtemp(prefix);
+        return created;
+      });
+      vi.mocked(fs.writeFile).mockImplementation(async (file, data, options) => {
+        // Simulate a write that creates sensitive bytes and then rejects.
+        await real.writeFile(file, failure === "partial-write" ? "synthetic partial prompt" : data, options);
+        wroteFile = true;
+        if (failure === "partial-write") throw new Error("synthetic partial-write failure");
+      });
+      vi.mocked(fs.rm).mockImplementation(real.rm);
+      const { ctx } = makeCtx({ promptTemplate: "{{taskBody}}" });
+      const onLog = vi.fn(async (_stream: string, text: string) => {
+        if ((failure === "query-log" && text.includes("using protected query file")) ||
+            (failure === "start-log" && text.includes("Starting Hermes Agent"))) {
+          throw new Error(`synthetic ${failure} failure`);
+        }
+      });
+      try {
+        await expect(execute({ ...ctx, onLog, context: { ...ctx.context, taskBody: "synthetic prompt ".repeat(8000) } } as any))
+          .rejects.toThrow(`synthetic ${failure} failure`);
+        expect(created).toBeDefined();
+        expect(wroteFile).toBe(true);
+        expect(serverUtils.runChildProcess).not.toHaveBeenCalled();
+        await expect(real.access(`${created}/query.txt`)).rejects.toMatchObject({ code: "ENOENT" });
+        await expect(real.access(created!)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        // Only synthetic test-owned resources; also runs on the unfixed RED path.
+        if (created) await real.rm(created, { recursive: true, force: true });
+        vi.mocked(fs.mkdtemp).mockImplementation(async (prefix) => `${prefix}test`);
+        vi.mocked(fs.writeFile).mockImplementation(async () => undefined);
+        vi.mocked(fs.rm).mockImplementation(async () => undefined);
+      }
+    },
+  );
 
   it("does not inherit PAPERCLIP_API_KEY without a harness token", async () => {
     const previousApiKey = process.env.PAPERCLIP_API_KEY;

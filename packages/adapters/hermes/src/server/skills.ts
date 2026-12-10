@@ -7,7 +7,6 @@ import type {
   AdapterSkillSnapshot,
 } from "@paperclipai/adapter-utils";
 import {
-  ensurePaperclipSkillSymlink,
   isPaperclipSkillSourceMissing,
   readInstalledSkillTargets,
   readPaperclipRuntimeSkillEntries,
@@ -213,6 +212,57 @@ export async function listHermesSkills(
   return buildHermesSkillSnapshot(ctx.config);
 }
 
+async function listSkillFiles(root: string, relative = ""): Promise<Map<string, Buffer>> {
+  const files = new Map<string, Buffer>();
+  const entries = await fs.readdir(path.join(root, relative), { withFileTypes: true });
+  for (const entry of entries) {
+    const childRelative = relative ? path.join(relative, entry.name) : entry.name;
+    if (entry.isDirectory()) {
+      for (const [name, bytes] of await listSkillFiles(root, childRelative)) files.set(name, bytes);
+    } else if (entry.isFile()) {
+      files.set(childRelative, await fs.readFile(path.join(root, childRelative)));
+    } else {
+      throw new Error(`unsupported skill entry ${childRelative}`);
+    }
+  }
+  return files;
+}
+
+async function isIdenticalSkillDirectory(left: string, right: string): Promise<boolean> {
+  const [leftFiles, rightFiles] = await Promise.all([listSkillFiles(left), listSkillFiles(right)]);
+  if (leftFiles.size !== rightFiles.size) return false;
+  for (const [name, bytes] of leftFiles) {
+    const other = rightFiles.get(name);
+    if (!other || !other.equals(bytes)) return false;
+  }
+  return true;
+}
+
+async function createPaperclipSkillLinkIfMissing(target: string, source: string): Promise<void> {
+  try {
+    // symlink() is an atomic create-if-absent operation. Never unlink a target
+    // observed as foreign; concurrent installs must leave their target intact.
+    await fs.symlink(source, target);
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "EEXIST") throw error;
+  }
+}
+
+async function isCompatibleSkillLink(target: string, source: string): Promise<boolean> {
+  const link = await fs.lstat(target).catch(() => null);
+  if (!link?.isSymbolicLink()) return false;
+  const linkedPath = await fs.readlink(target).catch(() => null);
+  if (!linkedPath) return false;
+  const resolvedLinkedPath = path.resolve(path.dirname(target), linkedPath);
+  if (resolvedLinkedPath === path.resolve(source)) return true;
+  const [linkedStat, sourceStat] = await Promise.all([
+    fs.stat(resolvedLinkedPath).catch(() => null),
+    fs.stat(source).catch(() => null),
+  ]);
+  if (!linkedStat?.isDirectory() || !sourceStat?.isDirectory()) return false;
+  return isIdenticalSkillDirectory(resolvedLinkedPath, source).catch(() => false);
+}
+
 export async function reconcileHermesPaperclipSkills(
   config: Record<string, unknown>,
   requestedDesiredSkills?: string[],
@@ -233,12 +283,8 @@ export async function reconcileHermesPaperclipSkills(
   for (const entry of availableEntries) {
     if (!desiredSet.has(entry.key) || isPaperclipSkillSourceMissing(entry)) continue;
     const target = path.join(skillsHome, entry.runtimeName);
-    await ensurePaperclipSkillSymlink(entry.source, target);
-    const linkedSource = await fs.readlink(target).catch(() => null);
-    const resolvedSource = linkedSource
-      ? path.resolve(path.dirname(target), linkedSource)
-      : null;
-    if (resolvedSource !== path.resolve(entry.source)) {
+    await createPaperclipSkillLinkIfMissing(target, entry.source);
+    if (!await isCompatibleSkillLink(target, entry.source)) {
       throw new Error(
         `Cannot reconcile Hermes skill "${entry.key}" because ${target} is occupied by another installation.`,
       );
